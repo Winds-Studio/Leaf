@@ -151,9 +151,8 @@ public final class GaleConfigMigration {
     }
 
     /**
-     * Archives the Gale world configuration of a world that was loaded, after its Leaf configuration was
-     * loaded and, if it had to be created, saved. Runs for every world when it is loaded, including worlds that
-     * plugins create later.
+     * Archives the Gale world configuration of a world. Runs for every world when it is loaded, including
+     * worlds that plugins create later.
      */
     public static void archiveWorldSource(Path worldDirectory) {
         if (configDirectory == null) {
@@ -232,10 +231,6 @@ public final class GaleConfigMigration {
         }
     }
 
-    /**
-     * Imports the values of one Gale file into the Leaf file it moved to: values the Leaf file does not
-     * have yet, once, without touching the file when a value is rejected.
-     */
     private static void migrateStage(Path srcPath, List<ResolvedMapping> mappings, ConfigFile leafConfig) {
         ConfigFile srcConfig = loadSrcConfig(srcPath);
         if (srcConfig == null) {
@@ -246,11 +241,8 @@ public final class GaleConfigMigration {
     }
 
     /**
-     * Reads the values that are to be imported from a Gale file, converted to the type of their option.
-     *
-     * <p>A null value is a missing value, as Gale reads it. A value that Gale would not have accepted for
-     * the option is an error; nothing is imported then. With {@code leafConfig}, an option that already has a
-     * value in the Leaf file keeps it, and a different Gale value is only warned about.</p>
+     * A null value is a missing value, as Gale reads it. With {@code leafConfig}, an option that already has a
+     * value in the Leaf file keeps it.
      *
      * @throws IllegalArgumentException if a value is not valid for its option
      */

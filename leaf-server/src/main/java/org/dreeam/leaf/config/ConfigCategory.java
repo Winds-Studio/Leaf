@@ -1,8 +1,5 @@
 package org.dreeam.leaf.config;
 
-/**
- * Categories available to annotation-driven configuration modules.
- */
 public enum ConfigCategory {
     ASYNC("async"),
     PERF("performance"),

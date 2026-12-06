@@ -7,8 +7,7 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * Indicates a config option that only reads value on server starts,
- * can't be changed by reloading config.
+ * Indicates a config option, or a module, that is only applied at startup.
  */
 @Documented
 @Retention(RetentionPolicy.RUNTIME)

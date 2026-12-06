@@ -5,7 +5,6 @@ import org.dreeam.leaf.config.util.ConfigVersion;
 
 import java.util.Objects;
 
-/** The server-wide Leaf configuration. */
 public final class LeafGlobalConfig extends LeafConfigAccessor {
 
     LeafGlobalConfig(ConfigFile configFile, ConfigVersion.Check version) {

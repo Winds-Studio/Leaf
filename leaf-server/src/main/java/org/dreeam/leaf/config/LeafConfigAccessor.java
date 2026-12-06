@@ -2,7 +2,6 @@ package org.dreeam.leaf.config;
 
 import io.github.thatsmusic99.configurationmaster.api.ConfigFile;
 import io.github.thatsmusic99.configurationmaster.api.ConfigSection;
-import org.dreeam.leaf.config.util.ConfigFileIO;
 import org.dreeam.leaf.config.util.ConfigValues;
 import org.jspecify.annotations.Nullable;
 
@@ -22,10 +21,6 @@ abstract class LeafConfigAccessor {
         this.configFile = configFile;
     }
 
-    /**
-     * Reads the value of a registered option. A missing or null value yields {@code def}; a value that is
-     * present but does not fit {@code type} is rejected.
-     */
     private Object value(Class<?> type, String path, Object def) {
         Object raw = configFile.get(path);
         return raw == null ? def : ConfigValues.parse(type, configFile, path, raw);
@@ -86,13 +81,11 @@ abstract class LeafConfigAccessor {
         return (long) value(long.class, path, def);
     }
 
-    @SuppressWarnings("unchecked")
     public List<String> getList(String path, List<String> def, String comment) {
         configFile.addDefault(path, def, comment);
         return (List<String>) value(List.class, path, def);
     }
 
-    @SuppressWarnings("unchecked")
     public List<String> getList(String path, List<String> def) {
         configFile.addDefault(path, def);
         return (List<String>) value(List.class, path, def);

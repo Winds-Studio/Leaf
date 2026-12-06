@@ -84,10 +84,6 @@ public class LeafConfig {
 
     /* Load & Reload */
 
-    /**
-     * Reloads the configuration on the calling thread, which has to be the server thread, like Paper does.
-     * Nothing is queued or locked, and a reload is not undone when a step after the commit fails.
-     */
     public static void reload(CommandSender sender) {
         long begin = System.nanoTime();
         MinecraftServer server = MinecraftServer.getServer();
@@ -135,7 +131,10 @@ public class LeafConfig {
     record LoadedLevel(Path worldDirectory, LeafWorldConfig config) {
     }
 
-    /** Where a reload stopped. Before {@link #CALLBACK} nothing was changed. */
+    /**
+     * Where a reload stopped.
+     * Before {@link #CALLBACK} nothing was changed.
+     */
     enum ReloadStage {
         CANDIDATE,
         CALLBACK,
@@ -164,11 +163,8 @@ public class LeafConfig {
 
     /**
      * Reloads the global configuration, the world defaults and the world configuration of the loaded levels.
-     *
-     * <p>Everything is read, migrated and checked first without touching the running configuration or any
-     * file. Then the new values are applied, the module callbacks run until the first one fails, and only
-     * after that the files are saved: world overrides that have to be brought up to date, the world defaults
-     * and the global file. There is no rollback.</p>
+     * Neither the running configuration nor any file changes before every candidate was read; nothing is
+     * rolled back after the commit.
      *
      * @return what was saved; a file that could not be written because access was denied is reported there
      * @throws ReloadException if the reload stopped

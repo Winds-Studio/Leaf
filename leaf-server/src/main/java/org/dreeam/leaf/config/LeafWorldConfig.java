@@ -17,25 +17,9 @@ import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.Map;
 
-/**
- * A world-level configuration initialized from {@link LeafConfig#worldDefaultsConfig()} with an
- * optional per-world overlay.
- *
- * <p>The file is never created by this class. Every world receives its own configuration instance,
- * initially inherits the shared defaults, and then applies values explicitly defined in
- * {@code leaf-world.yml}. World modules are exposed as typed fields for direct access through a
- * level's Leaf configuration.</p>
- */
 public final class LeafWorldConfig extends LeafConfigAccessor {
 
-    enum Source {
-        WORLD_DEFAULTS,
-        WORLD_OVERRIDE
-    }
-
     private final Source source;
-    // The values captured for @HotReloadUnsupported options when this instance was first bound.
-    // Allocated on demand, so a configuration without such options holds nothing.
     private @Nullable Map<Field, Object> initialValues;
 
     public SaveFireworks saveFireworks = new SaveFireworks();
@@ -67,5 +51,10 @@ public final class LeafWorldConfig extends LeafConfigAccessor {
 
     public boolean isWorldDefaults() {
         return this.source == Source.WORLD_DEFAULTS;
+    }
+
+    enum Source {
+        WORLD_DEFAULTS,
+        WORLD_OVERRIDE
     }
 }

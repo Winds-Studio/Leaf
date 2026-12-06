@@ -7,15 +7,9 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 
-/**
- * A dot-separated config version such as {@code 3.1}. Components are compared as numbers, missing
- * components count as 0: {@code 3.10 > 3.9} and {@code 3 == 3.0}.
- */
 public record ConfigVersion(List<Integer> components) implements Comparable<ConfigVersion> {
 
     /**
-     * Parses a version.
-     *
      * @throws IllegalArgumentException if {@code version} is not made of numeric components
      */
     public static ConfigVersion parse(String version) {
@@ -52,24 +46,10 @@ public record ConfigVersion(List<Integer> components) implements Comparable<Conf
         return 0;
     }
 
-    /**
-     * Returns whether {@code storedVersion}, a version a configuration was last written with, predates
-     * {@code version}. For example, {@code isBefore("3.0", "3.1")} is {@code true}.
-     *
-     * @param storedVersion a numeric dot-separated config version
-     * @param version       a numeric dot-separated config version, such as {@code 3.1}
-     * @throws IllegalArgumentException if a version is not a numeric dot-separated version
-     */
     public static boolean isBefore(String storedVersion, String version) {
         return parse(storedVersion).compareTo(parse(version)) < 0;
     }
 
-    /**
-     * Returns whether {@code storedVersion}, a version a configuration was last written with, is not older
-     * than {@code version}.
-     *
-     * @throws IllegalArgumentException if a version is not a numeric dot-separated version
-     */
     public static boolean isAtLeast(String storedVersion, String version) {
         return !isBefore(storedVersion, version);
     }
@@ -89,10 +69,6 @@ public record ConfigVersion(List<Integer> components) implements Comparable<Conf
         }
     }
 
-    /**
-     * The version of a global or world defaults file. Each file records its own migration progress. A file
-     * that does not exist yet starts at the current version.
-     */
     public static Check checkIfExists(ConfigFile file) {
         return Files.isRegularFile(file.getFile().toPath())
             ? check(file)
@@ -100,12 +76,6 @@ public record ConfigVersion(List<Integer> components) implements Comparable<Conf
     }
 
     /**
-     * Reads the {@code config-version} of an existing raw file.
-     *
-     * <p>A file without a version is read as the current version: it is warned about, not migrated and
-     * written back with the version. A version that cannot be parsed is rejected. A version newer than the
-     * supported one is warned about, not migrated and keeps its version when saved.</p>
-     *
      * @throws IllegalArgumentException if the version cannot be parsed
      */
     public static Check check(ConfigFile file) {

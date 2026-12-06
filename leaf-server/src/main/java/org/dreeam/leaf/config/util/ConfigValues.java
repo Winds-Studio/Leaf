@@ -83,7 +83,6 @@ public final class ConfigValues {
         throw new IllegalArgumentException("Unsupported configuration value type: " + type.getName());
     }
 
-    /** Creates the error reported for a value that is present but does not fit its option. */
     public static IllegalArgumentException invalid(
         ConfigFile file,
         String path,

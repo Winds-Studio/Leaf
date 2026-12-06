@@ -22,12 +22,7 @@ public final class ConfigMigrationContext {
         this.storedVersion = Objects.requireNonNull(storedVersion, "storedVersion");
     }
 
-    /**
-     * Returns whether the file being migrated was last written by a Leaf version older than {@code version}.
-     *
-     * @param version a numeric dot-separated config version, such as {@code 3.1}
-     * @throws IllegalArgumentException if {@code version} is not a numeric dot-separated version
-     */
+    /** Whether the file being migrated was last written by a Leaf version older than {@code version}. */
     public boolean isBefore(String version) {
         return this.storedVersion.compareTo(ConfigVersion.parse(version)) < 0;
     }
