@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BadgersMC <136206402+BadgersMC@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 07:51:27 -0500
+Subject: [PATCH] Add optional crystal and anchor interaction synchronization
+
+
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index edad1bd673c5913e2339cfa830b6684e21b091e2..615d57a0b537b328cce01ba8190f334437c02328 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -367,13 +367,31 @@ public class ServerEntity {
+ 
+     public void removePairing(final ServerPlayer player) {
+         this.entity.stopSeenByPlayer(player);
+-        player.connection.send(new ClientboundRemoveEntitiesPacket(this.entity.getId()));
++        // Leaf start - optional crystal lifecycle flushing
++        final ClientboundRemoveEntitiesPacket packet = new ClientboundRemoveEntitiesPacket(this.entity.getId());
++        final Entity.RemovalReason removalReason = org.dreeam.leaf.config.modules.gameplay.CrystalAnchorSync.crystalRemovalFlush
++            && this.entity instanceof net.minecraft.world.entity.boss.enderdragon.EndCrystal ? this.entity.getRemovalReason() : null;
++        if (removalReason != null && removalReason.shouldDestroy()) {
++            player.connection.leaf$sendWithImmediateFlush(packet);
++        } else {
++            player.connection.send(packet);
++        }
++        // Leaf end - optional crystal lifecycle flushing
+     }
+ 
+     public void addPairing(final ServerPlayer player) {
+         List<Packet<? super ClientGamePacketListener>> packets = new ArrayList<>();
+         this.sendPairingData(player, packets::add);
+-        player.connection.send(new ClientboundBundlePacket(packets));
++        // Leaf start - optional crystal lifecycle flushing
++        final ClientboundBundlePacket packet = new ClientboundBundlePacket(packets);
++        if (org.dreeam.leaf.config.modules.gameplay.CrystalAnchorSync.crystalSpawnFlush
++            && this.entity instanceof net.minecraft.world.entity.boss.enderdragon.EndCrystal
++            && this.entity.tickCount <= 1 && !packets.isEmpty()) {
++            player.connection.leaf$sendWithImmediateFlush(packet);
++        } else {
++            player.connection.send(packet);
++        }
++        // Leaf end - optional crystal lifecycle flushing
+         this.entity.startSeenByPlayer(player);
+     }
+ 
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 2bdb335e0a83ff8f756d66ac3ede58479075262f..429f3775c97731d235e8783dfafc3d8d35bc37b2 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -357,6 +357,15 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+     }
+ 
+     public void send(final Packet<?> packet, final @Nullable ChannelFutureListener listener) {
++        this.send(packet, listener, false);
++    }
++
++    // Leaf start - optional immediate melee velocity flush
++    public void leaf$sendWithImmediateFlush(final Packet<?> packet) {
++        this.send(packet, null, true);
++    }
++
++    private void send(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean forceFlush) {
+         // CraftBukkit start
+         if (packet == null) {
+             return;
+@@ -368,7 +377,7 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+             this.close();
+         }
+ 
+-        boolean flush = !this.suspendFlushingOnServerThread || !this.server.isSameThread();
++        boolean flush = forceFlush || !this.suspendFlushingOnServerThread || !this.server.isSameThread(); // Leaf - optional immediate melee velocity flush
+ 
+         try {
+             this.connection.send(packet, listener, flush);
+@@ -380,6 +389,8 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+         }
+     }
+ 
++    // Leaf end - optional immediate melee velocity flush
++
+     @Deprecated // Paper - kick event causes TODO check on update: ensure all call to this are from the configuration phase
+     public void disconnect(final Component reason) {
+         // Paper start - kick event causes
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 787e7074c7ab3883264554ce4b41ae2927a987a7..108ba04f540810802626b6f00bfa39ba67e840f9 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -2269,6 +2269,13 @@ public class ServerGamePacketListenerImpl
+                         } else if (pos.getY() < minY) {
+                             this.player.sendBuildLimitMessage(false, minY);
+                         } else {
++                            // Leaf start - optional crystal and anchor interaction synchronization
++                            final boolean leafCrystalSync = org.dreeam.leaf.config.modules.gameplay.CrystalAnchorSync.crystalPlacementSync && itemStack.is(Items.END_CRYSTAL);
++                            final boolean leafAnchorEnabled = org.dreeam.leaf.config.modules.gameplay.CrystalAnchorSync.anchorBlockSync;
++                            final BlockState leafBefore = leafAnchorEnabled ? level.getBlockStateIfLoaded(pos) : null;
++                            final boolean leafAnchorSync = leafAnchorEnabled && (itemStack.is(Items.RESPAWN_ANCHOR)
++                                || (leafBefore != null && leafBefore.is(net.minecraft.world.level.block.Blocks.RESPAWN_ANCHOR)));
++                            // Leaf end - optional crystal and anchor interaction synchronization
+                             SwingAnimation swingAnimation = itemStack.getInteractAnimation();
+                             // Paper start - Allow using signs inside spawn protection
+                             final boolean passthroughSignInteraction = (level.paperConfig().spawn.allowUsingSignsInsideSpawnProtection && level.getBlockState(pos).getBlock() instanceof net.minecraft.world.level.block.SignBlock);
+@@ -2317,6 +2324,19 @@ public class ServerGamePacketListenerImpl
+ 
+                             this.send(new ClientboundBlockUpdatePacket(level, pos));
+                             this.send(new ClientboundBlockUpdatePacket(level, pos.relative(direction)));
++                            // Leaf start - optional crystal and anchor interaction synchronization
++                            // Acknowledge only after the existing authoritative block corrections.
++                            if (leafCrystalSync || leafAnchorSync) {
++                                this.player.containerMenu.broadcastChanges();
++                                if (hand == InteractionHand.OFF_HAND && this.player.containerMenu != this.player.inventoryMenu) {
++                                    this.player.containerSynchronizer.sendOffHandSlotChange();
++                                }
++                                if (this.ackBlockChangesUpTo >= 0) {
++                                    this.leaf$sendWithImmediateFlush(new ClientboundBlockChangedAckPacket(this.ackBlockChangesUpTo));
++                                    this.ackBlockChangesUpTo = -1;
++                                }
++                            }
++                            // Leaf end - optional crystal and anchor interaction synchronization
+                         }
+                         if (io.papermc.paper.configuration.GlobalConfiguration.get().unsupportedSettings.updateEquipmentOnPlayerActions) this.player.detectEquipmentUpdates(); // Paper - Force update attributes.
+                         // Paper - Remove unused warning
