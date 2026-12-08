@@ -14,6 +14,7 @@ public class Knockback extends ConfigModule {
     public static boolean canPlayerKnockbackZombie = true;
     public static boolean oldBlastProtectionKnockbackBehavior = false;
     public static boolean useLegacyTrackerTicking = false;
+    public static volatile boolean immediateKnockbackFlush = false;
     private static boolean legacyTrackerTickingInitialized;
 
     @Override
@@ -34,6 +35,12 @@ public class Knockback extends ConfigModule {
                 "使玩家可以击退僵尸."
             ));
         oldBlastProtectionKnockbackBehavior = globalConfig.getBoolean(basePath() + ".old-blast-protection-explosion-knockback", oldBlastProtectionKnockbackBehavior);
+
+        immediateKnockbackFlush = globalConfig.getBoolean(basePath() + ".immediate-knockback-flush", false,
+            globalConfig.pickStringRegionBased(
+                "Immediately flush accepted melee PvP velocity packets. May increase network wakeups.",
+                "Immediately flush accepted melee PvP velocity packets. May increase network wakeups."
+            ));
 
         if (legacyTrackerTickingInitialized) {
             globalConfig.getConfigSection(basePath());
