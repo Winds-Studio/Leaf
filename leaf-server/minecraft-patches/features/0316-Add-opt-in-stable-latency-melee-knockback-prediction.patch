@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BadgersMC <136206402+BadgersMC@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 13:33:48 -0500
+Subject: [PATCH] Add opt-in stable-latency melee knockback prediction
+
+
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 429f3775c97731d235e8783dfafc3d8d35bc37b2..f8f05a9b4f7599eab6013adcdedf4a660b63329a 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -46,6 +46,7 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+     private boolean closed = false;
+     private it.unimi.dsi.fastutil.longs.LongList keepAlives = new it.unimi.dsi.fastutil.longs.LongArrayList(); // Gale - Purpur - send multiple keep-alive packets
+     private volatile int latency; // Paper - improve keepalives - make volatile
++    private volatile org.dreeam.leaf.util.KnockbackPrediction.@Nullable LatencySamples leaf$meleeLatencySamples;
+     private final io.papermc.paper.util.KeepAlive keepAlive; // Paper - improve keepalives
+     private volatile boolean suspendFlushingOnServerThread = false;
+     // CraftBukkit start
+@@ -118,6 +119,7 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+                 int ping = (int) (Util.getMillis() - packet.getId());
+                 int updatedLatency = (this.latency * 3 + ping) / 4;
+                 this.latency = updatedLatency;
++                this.leaf$recordMeleeLatency(ping, now);
+                 this.keepAlivePending = false;
+                 this.keepAlives.clear(); // We got a valid response, let's roll with it and forget the rest
+             }
+@@ -133,6 +135,7 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+             this.keepAlive.pingCalculator5s.update(response);
+ 
+             this.latency = this.keepAlive.pingCalculator5s.getAvgLatencyMS();
++            this.leaf$recordMeleeLatency((now - pending.txTimeNS()) / 1_000_000L, now);
+             return;
+         }
+         } // Gale - Purpur - send multiple keep-alive packets
+@@ -509,6 +512,17 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+         return this.latency;
+     }
+ 
++    private void leaf$recordMeleeLatency(final long roundTripMillis, final long now) {
++        if (org.dreeam.leaf.config.modules.gameplay.Knockback.knockbackSynchronization) {
++            this.leaf$meleeLatencySamples = org.dreeam.leaf.util.KnockbackPrediction.LatencySamples.record(this.leaf$meleeLatencySamples, roundTripMillis, now);
++        }
++    }
++
++    public int leaf$stableMeleeLatency() {
++        final var samples = this.leaf$meleeLatencySamples;
++        return samples == null ? -1 : samples.stableLatency(System.nanoTime());
++    }
++
+     protected CommonListenerCookie createCookie(final ClientInformation clientInformation) {
+         // Paper start - listener handoff should reset pending keepalive expectations
+         return new CommonListenerCookie(
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index d6adac584e54d2503be91192114dc5386056f62a..ae3838e6ce19fab47b7941fbb9970194d826827a 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -2168,17 +2168,36 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             }
+ 
+             Vec3 deltaVector = new Vec3(xd, 0.0, zd).normalize().scale(power);
++            // Use the real native knockback power (including sprint/cooldown/enchantment and resistance).
++            final Player.@Nullable PredictedMeleeKnockback prediction = org.dreeam.leaf.config.modules.gameplay.Knockback.knockbackSynchronization
++                && !this.onGround() && this.isAlive()
++                && power > 0.0 && Double.isFinite(power) && this instanceof ServerPlayer && attacker instanceof ServerPlayer player
++                && source.getDirectEntity() == attacker
++                && eventCause == io.papermc.paper.event.entity.EntityKnockbackEvent.Cause.ENTITY_ATTACK
++                ? player.leaf$getPredictedMeleeKnockback(this, source) : null;
++            final double predictedY = prediction != null && prediction.matchesVerticalMotion(deltaMovement.y)
++                ? Math.max(deltaMovement.y, Math.min(0.4, (prediction.applied() ? deltaMovement.y / 2.0 : 0.0) + power))
++                : deltaMovement.y;
++            final boolean compensated = prediction != null && predictedY > deltaMovement.y;
+             Vec3 targetMovement = new Vec3( // Paper - knockback events
+                 deltaMovement.x / 2.0 - deltaVector.x,
+-                this.onGround() ? Math.min(0.4, deltaMovement.y / 2.0 + power) : deltaMovement.y,
++                this.onGround() ? Math.min(0.4, deltaMovement.y / 2.0 + power) : predictedY,
+                 deltaMovement.z / 2.0 - deltaVector.z
+             );
+             // Paper start - knockback events
+             Vec3 knockback = targetMovement.subtract(deltaMovement);
+             io.papermc.paper.event.entity.EntityKnockbackEvent event = CraftEventFactory.callEntityKnockbackEvent(this.getBukkitEntity(), attacker, attacker, eventCause, power, knockback);
+             if (event.isCancelled()) {
++                if (prediction != null) prediction.veto();
+                 return;
+             }
++            if (prediction != null) {
++                if (event.getKnockback().getY() != knockback.y) {
++                    prediction.veto(); // Preserve plugin-provided vertical knockback for the rest of this hit.
++                } else if (compensated) {
++                    prediction.accept(deltaMovement.y + event.getKnockback().getY());
++                }
++            }
+ 
+             this.needsSync = true;
+             this.setDeltaMovement(deltaMovement.add(event.getKnockback().getX(), event.getKnockback().getY(), event.getKnockback().getZ()));
+diff --git a/net/minecraft/world/entity/player/Player.java b/net/minecraft/world/entity/player/Player.java
+index a4f14347d47874f7d904c9cdb4d2294d69509be6..e4f36bf8224698d9588b52f5b2f3292a0c3aacf2 100644
+--- a/net/minecraft/world/entity/player/Player.java
++++ b/net/minecraft/world/entity/player/Player.java
+@@ -149,6 +149,7 @@ public abstract class Player extends Avatar implements ContainerUser {
+     private static final int DEFAULT_SCORE = 0;
+     public static final float CREATIVE_ENTITY_INTERACTION_RANGE_MODIFIER_VALUE = 2.0F;
+     private final Inventory inventory;
++    private @Nullable PredictedMeleeKnockback leaf$predictedMeleeKnockback;
+     protected PlayerEnderChestContainer enderChestInventory = new PlayerEnderChestContainer(this); // CraftBukkit - add "this" to constructor
+     public final InventoryMenu inventoryMenu;
+     public AbstractContainerMenu containerMenu;
+@@ -1112,11 +1113,27 @@ public abstract class Player extends Avatar implements ContainerUser {
+                     }
+ 
+                     Vec3 oldMovement = entity.getDeltaMovement();
+-                    boolean wasHurt = entity.hurtOrSimulate(damageSource, totalDamage);
++                    // Scope compensation to this exact attack, including its native extra knockback.
++                    final var previousPrediction = this.leaf$predictedMeleeKnockback;
++                    this.leaf$predictedMeleeKnockback = null;
++                    boolean wasHurt;
++                    try {
++                        if (org.dreeam.leaf.config.modules.gameplay.Knockback.knockbackSynchronization && this instanceof ServerPlayer && entity instanceof ServerPlayer victim
++                            && damageSource.getDirectEntity() == this && !this.isAutoSpinAttack()
++                            && !this.level().getCraftServer().getPluginManager().isPluginEnabled("KnockbackSync")
++                            && leaf$predictsLanding(victim, oldMovement)) {
++                            this.leaf$predictedMeleeKnockback = new PredictedMeleeKnockback(victim, damageSource, oldMovement.y);
++                        }
++                        wasHurt = entity.hurtOrSimulate(damageSource, totalDamage);
++                        if (wasHurt) {
++                            this.causeExtraKnockback(
++                                entity, this.getKnockback(entity, damageSource) + (knockbackAttack ? 0.5F : 0.0F), oldMovement, damageSource, totalDamage, true
++                            );
++                        }
++                    } finally {
++                        this.leaf$predictedMeleeKnockback = previousPrediction;
++                    }
+                     if (wasHurt) {
+-                        this.causeExtraKnockback(
+-                            entity, this.getKnockback(entity, damageSource) + (knockbackAttack ? 0.5F : 0.0F), oldMovement, damageSource, totalDamage, true
+-                        );
+                         if (sweepAttack) {
+                             this.doSweepAttack(entity, baseDamage, damageSource, attackStrengthScale);
+                         }
+@@ -1301,11 +1318,80 @@ public abstract class Player extends Avatar implements ContainerUser {
+             // Leaf end - optional immediate melee velocity flush
+             entity.syncVelocity = false;
+             entity.setDeltaMovement(oldMovement);
++            } else {
++                final var prediction = this.leaf$getPredictedMeleeKnockback(entity, damageSource);
++                if (prediction != null && prediction.applied()) {
++                    // Do not retry a cancelled compensated velocity through the tracker.
++                    entity.syncVelocity = false;
++                    entity.setDeltaMovement(oldMovement);
++                }
+             }
+             // CraftBukkit end
+         }
+     }
+ 
++    // A synchronous, attack-scoped prediction. No on-ground flag or position is changed.
++    public @Nullable PredictedMeleeKnockback leaf$getPredictedMeleeKnockback(final Entity target, final DamageSource source) {
++        final var prediction = this.leaf$predictedMeleeKnockback;
++        return prediction != null && prediction.target == target && prediction.source == source
++            && target.level() == prediction.level && target.position().equals(prediction.position) ? prediction : null;
++    }
++
++    public static final class PredictedMeleeKnockback {
++        private final Entity target;
++        private final DamageSource source;
++        private final Level level;
++        private final Vec3 position;
++        private double expectedY;
++        private boolean applied;
++        private boolean vetoed;
++
++        private PredictedMeleeKnockback(final Entity target, final DamageSource source, final double expectedY) {
++            this.target = target;
++            this.source = source;
++            this.level = target.level();
++            this.position = target.position();
++            this.expectedY = expectedY;
++        }
++
++        public boolean applied() {
++            return this.applied;
++        }
++
++        public boolean matchesVerticalMotion(final double currentY) {
++            if (currentY != this.expectedY) this.veto();
++            return !this.vetoed;
++        }
++
++        public void accept(final double currentY) {
++            this.expectedY = currentY;
++            this.applied = true;
++        }
++
++        public void veto() {
++            this.vetoed = true;
++        }
++    }
++
++    private static boolean leaf$predictsLanding(final ServerPlayer victim, final Vec3 movement) {
++        final int latency = victim.connection.leaf$stableMeleeLatency();
++        if (latency <= org.dreeam.leaf.util.KnockbackPrediction.MIN_LATENCY_MILLIS
++            || !victim.isAlive() || victim.onGround() || victim.isFallFlying() || victim.getAbilities().flying
++            || victim.isPassenger() || victim.isNoGravity() || victim.isInWater() || victim.isInLava()
++            || victim.onClimbable() || victim.hasEffect(MobEffects.SLOW_FALLING) || victim.hasEffect(MobEffects.LEVITATION)
++            || victim.getBlockStateOn().is(net.minecraft.world.level.block.Blocks.SCAFFOLDING)
++            || victim.level().getBlockState(victim.blockPosition()).is(net.minecraft.world.level.block.Blocks.COBWEB)) {
++            return false;
++        }
++
++        final AABB box = victim.getBoundingBox();
++        final double probeDepth = org.dreeam.leaf.util.KnockbackPrediction.MAX_GROUND_DISTANCE + 1.0E-6;
++        final double groundDistance = -net.minecraft.world.phys.shapes.Shapes.collide(Direction.Axis.Y, box,
++            victim.level().getBlockCollisions(victim, box.expandTowards(0, -probeDepth, 0)), -probeDepth);
++        return org.dreeam.leaf.util.KnockbackPrediction.predictsLanding(movement.y, groundDistance,
++            victim.getGravity(), latency, victim.level().tickRateManager().tickrate());
++    }
++
+     @Override
+     public float getVoicePitch() {
+         return 1.0F;
