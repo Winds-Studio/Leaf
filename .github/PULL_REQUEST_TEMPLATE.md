@@ -1,9 +1,11 @@
 ## Motivation
-[Describe the problem or feature this PR addresses]
+[The problem or feature this PR addresses]
 
 ## Changes
-[Summarize the changes made]
+[What changes, and any risk or tradeoff. Do not list every file]
+
+## Testing
+[What you ran and what happened, or "Not tested"]
 
 ## Context
-Was AI used to write the description of this pull request: [Yes/No]
-Was AI used to write the code changes: [Yes/No]
+AI use: [None / Description / Code / Both]
