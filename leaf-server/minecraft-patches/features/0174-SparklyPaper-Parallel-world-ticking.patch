@@ -12,7 +12,7 @@ Co-authored-by: MrlingXD <90316914+wling-art@users.noreply.github.com>
 Commit: a274e6617255a93d567efdf00762e492aa2df535
 
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
-index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..f6491da4948060d587e208888a2ce1d8116a5c96 100644
+index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..429f1e5e65fca9b6f31029cddd545320a3f18d18 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
 @@ -1169,7 +1169,7 @@ public final class ChunkHolderManager {
@@ -57,6 +57,16 @@ index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..f6491da4948060d587e208888a2ce1d8
  
          if (!PlatformHooks.get().allowAsyncTicketUpdates() && !isTickThread) {
              TickThread.ensureTickThread("Cannot asynchronously process ticket updates");
+@@ -1514,7 +1522,8 @@ public final class ChunkHolderManager {
+             }
+         }
+ 
+-        if (isTickThread) {
++        // These call chunk events, so world threads leave them to the main thread unless they are blocked on a chunk
++        if (isTickThread && (!TickThread.isServerLevelTickThread() || this.world.getChunkSource().mainThreadProcessor.pwt$isBlocking())) { // Leaf - SparklyPaper - parallel world ticking
+             ret |= this.processPendingFullUpdate();
+         }
+ 
 diff --git a/io/papermc/paper/entity/activation/ActivationRange.java b/io/papermc/paper/entity/activation/ActivationRange.java
 index 922c95a3bbdc27ff86ce74ecedb0bc63d4018f93..4d8d90b1e6c088bcfe45c8fb4cddefd30678884f 100644
 --- a/io/papermc/paper/entity/activation/ActivationRange.java
@@ -181,7 +191,7 @@ index ca046e44445c68f430ac1936b1f6312386cd5569..a518b7f52b93fecf034d7695a766b75a
                  // Paper end
                  // CraftBukkit start
 diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
-index 099cf0bc7436866abff63ae00056ce972d581db4..e8537cdbdd9739396a95eee3e85d9496b34f9c3d 100644
+index 099cf0bc7436866abff63ae00056ce972d581db4..023861d6ba42229650853817de812720c95ad9f5 100644
 --- a/net/minecraft/server/MinecraftServer.java
 +++ b/net/minecraft/server/MinecraftServer.java
 @@ -336,6 +336,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
@@ -192,7 +202,7 @@ index 099cf0bc7436866abff63ae00056ce972d581db4..e8537cdbdd9739396a95eee3e85d9496
      // Paper start - improve tick loop
      public final ca.spottedleaf.common.time.TickData tickTimes1s  = new ca.spottedleaf.common.time.TickData(java.util.concurrent.TimeUnit.SECONDS.toNanos(1L));
      public final ca.spottedleaf.common.time.TickData tickTimes5s  = new ca.spottedleaf.common.time.TickData(java.util.concurrent.TimeUnit.SECONDS.toNanos(5L));
-@@ -483,21 +484,47 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -483,6 +484,59 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      private long lastMidTickExecute;
      private long lastMidTickExecuteFailure;
  
@@ -212,45 +222,60 @@ index 099cf0bc7436866abff63ae00056ce972d581db4..e8537cdbdd9739396a95eee3e85d9496
 +    // Leaf end - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
 +
 +    // Leaf start - SparklyPaper - parallel world ticking
-+    private boolean pwt$tickLevelMidTickTasks(final ServerLevel world) {
-+        long currTime = System.nanoTime();
-+        if (currTime - world.moonrise$getLastMidTickFailure() <= TASK_EXECUTION_FAILURE_BACKOFF) {
-+            return false;
++    // Same budget and backoff as moonrise$executeMidTickTasks, folded into one deadline per world.
++    private static void pwt$executeMidTickTasks(final ServerLevel level) {
++        final long startTime = System.nanoTime();
++        if (startTime - level.pwt$nextMidTick <= 0L) {
++            return;
 +        }
-+        if (!world.getChunkSource().pollTask()) {
-+            // we need to back off if this fails
-+            world.moonrise$setLastMidTickFailure(currTime);
-+            return false;
++
++        final ServerChunkCache chunkSource = level.getChunkSource();
++        boolean moreTasks;
++        long currTime;
++        do {
++            moreTasks = chunkSource.pollTask();
++            currTime = System.nanoTime();
++        } while (moreTasks && currTime - startTime < MAX_CHUNK_EXEC_TIME);
++
++        final long execTime = Math.min(currTime - startTime, MAX_CHUNK_EXEC_TIME + 10L * 1000L * 1000L); // 10ms
++        final long backoff = execTime * (CHUNK_TASK_QUEUE_BACKOFF_MIN_TIME / MAX_CHUNK_EXEC_TIME);
++        level.pwt$nextMidTick = currTime + (moreTasks ? backoff : Math.max(backoff, TASK_EXECUTION_FAILURE_BACKOFF));
++    }
++
++    public final java.util.Queue<Runnable> pwt$postLevelTickTasks = new java.util.concurrent.ConcurrentLinkedQueue<>();
++
++    private void pwt$runPostLevelTickTasks() {
++        Runnable task;
++        while ((task = this.pwt$postLevelTickTasks.poll()) != null) {
++            try {
++                task.run();
++            } catch (final Throwable throwable) {
++                LOGGER.error("Failed to process chunk callback", throwable);
++            }
 +        }
-+        return true;
++        for (final ServerLevel level : this.getAllLevels()) {
++            level.getChunkSource().runDistanceManagerUpdates();
++        }
 +    }
 +    // Leaf end - SparklyPaper - parallel world ticking
 +
      private boolean tickMidTickTasks() {
          // give all worlds a fair chance at by targeting them all.
          // if we execute too many tasks, that's fine - we have logic to correctly handle overuse of allocated time.
-+        // Leaf start - SparklyPaper - parallel world ticking - only mid-tick the level for the current thread
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && Thread.currentThread() instanceof ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread levelThread) {
-+            return this.pwt$tickLevelMidTickTasks(levelThread.currentTickingServerLevel);
-+        }
-+        // Leaf end - SparklyPaper - parallel world ticking - only mid-tick the level for the current thread
-         boolean executed = false;
-         for (final ServerLevel world : this.getAllLevels()) {
--            long currTime = System.nanoTime();
--            if (currTime - ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)world).moonrise$getLastMidTickFailure() <= TASK_EXECUTION_FAILURE_BACKOFF) {
--                continue;
--            }
--            if (!world.getChunkSource().pollTask()) {
--                // we need to back off if this fails
--                ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)world).moonrise$setLastMidTickFailure(currTime);
--            } else {
--                executed = true;
--            }
-+            executed |= this.pwt$tickLevelMidTickTasks(world); // Leaf end - SparklyPaper - parallel world ticking - extracts method
-         }
+@@ -505,6 +559,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
-         return executed;
-@@ -1828,6 +1855,23 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     @Override
+     public final void moonrise$executeMidTickTasks() {
++        // Leaf start - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && Thread.currentThread() instanceof ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread levelThread) {
++            pwt$executeMidTickTasks(levelThread.currentTickingServerLevel);
++            return;
++        }
++        // Leaf end - SparklyPaper - parallel world ticking
+         final long startTime = System.nanoTime();
+         if ((startTime - this.lastMidTickExecute) <= CHUNK_TASK_QUEUE_BACKOFF_MIN_TIME || (startTime - this.lastMidTickExecuteFailure) <= TASK_EXECUTION_FAILURE_BACKOFF) {
+             // it's shown to be bad to constantly hit the queue (chunk loads slow to a crawl), even if no tasks are executed.
+@@ -1828,6 +1888,23 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
      public final io.papermc.paper.threadedregions.EntityScheduler.EntitySchedulerTickList entitySchedulerTickList = new io.papermc.paper.threadedregions.EntityScheduler.EntitySchedulerTickList(); // Paper - optimise Folia entity scheduler
  
@@ -274,7 +299,7 @@ index 099cf0bc7436866abff63ae00056ce972d581db4..e8537cdbdd9739396a95eee3e85d9496
      protected void tickChildren(final BooleanSupplier haveTime) {
          ProfilerFiller profiler = Profiler.get();
          this.getPlayerList().getPlayers().forEach(playerx -> playerx.connection.suspendFlushing());
-@@ -1878,27 +1922,52 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1878,29 +1955,56 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          this.updateEffectiveRespawnData();
  
          this.isIteratingOverLevels = true; // Paper - Throw exception on world create while being ticked
@@ -335,8 +360,12 @@ index 099cf0bc7436866abff63ae00056ce972d581db4..e8537cdbdd9739396a95eee3e85d9496
 +        this.pwt$submitOrder.clear(); // Leaf - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
          this.isIteratingOverLevels = false; // Paper - Throw exception on world create while being ticked
  
++        if (parallelWorldTicking) this.pwt$runPostLevelTickTasks(); // Leaf - SparklyPaper - parallel world ticking
++
          profiler.popPush("connection");
-@@ -1989,6 +2058,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         this.tickConnection();
+         profiler.popPush("players");
+@@ -1989,6 +2093,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          Map<ResourceKey<Level>, ServerLevel> oldLevels = this.levels;
          Map<ResourceKey<Level>, ServerLevel> newLevels = Maps.newLinkedHashMap(oldLevels);
          newLevels.remove(level.dimension());
@@ -431,19 +460,24 @@ index 1465e07aab8a6b0c7fc0f4e244d524be78ed8274..1205516c00335b5eacabad1b0ef022f9
  
          // Gale start - Pufferfish - SIMD support
 diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
-index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..598e382d5f6c4a243c4e7eff2e06838c6d910318 100644
+index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..39116cb092e259fde27a62b4b2ab71e4f3c9e6ad 100644
 --- a/net/minecraft/server/level/ServerChunkCache.java
 +++ b/net/minecraft/server/level/ServerChunkCache.java
-@@ -182,6 +182,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+@@ -894,6 +894,12 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+             return ServerChunkCache.this.mainThread;
+         }
  
-             // call mid-tick tasks for chunk system
-             if ((i & 7) == 0) {
-+                if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) // Leaf - SparklyPaper - parallel world ticking (only run mid-tick at the end of each tick / fixes concurrency bugs related to executeMidTickTasks)
-                 ((ca.spottedleaf.moonrise.patches.chunk_system.server.ChunkSystemMinecraftServer)this.level.getServer()).moonrise$executeMidTickTasks();
-                 continue;
-             }
++        // Leaf start - SparklyPaper - parallel world ticking
++        public boolean pwt$isBlocking() {
++            return this.shouldRunAllTasks();
++        }
++        // Leaf end - SparklyPaper - parallel world ticking
++
+         @Override
+         protected void doRunTask(final Runnable task) {
+             Profiler.get().incrementCounter("runTask");
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 66bca6ce0b1f51a3782f675f186908b9d5348b29..3acd1430fe15c9a87191c826d027c13b1edfa0a6 100644
+index 66bca6ce0b1f51a3782f675f186908b9d5348b29..4558265fdad28ee7073ca37929feaf3ca6b5371c 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -197,7 +197,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
@@ -465,15 +499,16 @@ index 66bca6ce0b1f51a3782f675f186908b9d5348b29..3acd1430fe15c9a87191c826d027c13b
  
      // CraftBukkit start
      private final ResourceKey<LevelStem> typeKey;
-@@ -322,6 +325,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -322,6 +325,8 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private final ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.ChunkDataController chunkDataController;
      private final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler chunkTaskScheduler;
      private long lastMidTickFailure;
++    public long pwt$nextMidTick = System.nanoTime(); // Leaf - SparklyPaper - parallel world ticking
 +    public long pwt$lastTickNanos; // Leaf - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
      private long tickedBlocksOrFluids;
      private final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers = new ca.spottedleaf.moonrise.common.misc.NearbyPlayers((ServerLevel)(Object)this);
      private static final LevelChunk[] EMPTY_LEVEL_CHUNKS = new LevelChunk[0];
-@@ -763,6 +767,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -763,6 +768,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          this.chunkDataController = new ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.ChunkDataController((ServerLevel)(Object)this, this.chunkTaskScheduler);
          // Paper end - rewrite chunk system
          this.getCraftServer().addWorld(this.getWorld()); // CraftBukkit
@@ -487,52 +522,7 @@ index 66bca6ce0b1f51a3782f675f186908b9d5348b29..3acd1430fe15c9a87191c826d027c13b
      }
  
      // Paper start
-@@ -834,6 +845,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
-             profiler.pop();
-         }
- 
-+        // Leaf start - SparklyPaper - parallel world ticking
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && (++this.tickedBlocksOrFluids & 7L) != 0L) { // Execute mid-tick tasks if PWT is enabled
-+            this.moonrise$midTickTasks();
-+        }
-+        // Leaf end - SparklyPaper - parallel world ticking
-+
-         int percentage = this.getGameRules().get(GameRules.PLAYERS_SLEEPING_PERCENTAGE);
-         if (this.purpurConfig.playersSkipNight && this.sleepStatus.areEnoughSleeping(percentage) && this.sleepStatus.areEnoughDeepSleeping(percentage, this.players)) { // Purpur - Config for skipping night
-             Optional<Holder<WorldClock>> defaultClock = this.dimensionType().defaultClock();
-@@ -941,6 +958,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
-                                         entity.discard(org.bukkit.event.entity.EntityRemoveEvent.Cause.DISCARD);
-                                         // Paper end - Prevent block entity and entity crashes
-                                     }
-+                                    if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) // Leaf - SparklyPaper - parallel world ticking (only run mid-tick at the end of each tick / fixes concurrency bugs related to executeMidTickTasks)
-                                     this.moonrise$midTickTasks(); // Paper - rewrite chunk system
-                                     // Gale end - Airplane - remove lambda from ticking guard - copied from guardEntityTick
-                                     profiler.pop();
-@@ -1449,7 +1467,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
-             fluidState.tick(this, pos, blockState);
-         }
-         // Paper start - rewrite chunk system
--        if ((++this.tickedBlocksOrFluids & 7L) != 0L) {
-+        // Leaf start - SparklyPaper - parallel world ticking (only run mid-tick at the end of each tick / fixes concurrency bugs related to executeMidTickTasks)
-+        ++this.tickedBlocksOrFluids;
-+        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && (this.tickedBlocksOrFluids & 7L) != 0L) {
-+            // Leaf end - SparklyPaper - parallel world ticking (only run mid-tick at the end of each tick / fixes concurrency bugs related to executeMidTickTasks)
-             ((ca.spottedleaf.moonrise.patches.chunk_system.server.ChunkSystemMinecraftServer)this.server).moonrise$executeMidTickTasks();
-         }
-         // Paper end - rewrite chunk system
-@@ -1462,7 +1483,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
-             state.tick(this, pos, this.random);
-         }
-         // Paper start - rewrite chunk system
--        if ((++this.tickedBlocksOrFluids & 7L) != 0L) {
-+        // Leaf start - SparklyPaper - parallel world ticking (only run mid-tick at the end of each tick / fixes concurrency bugs related to executeMidTickTasks)
-+        ++this.tickedBlocksOrFluids;
-+        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && (this.tickedBlocksOrFluids & 7L) != 0L) {
-+            // Leaf end - SparklyPaper - parallel world ticking (only run mid-tick at the end of each tick / fixes concurrency bugs related to executeMidTickTasks)
-             ((ca.spottedleaf.moonrise.patches.chunk_system.server.ChunkSystemMinecraftServer)this.server).moonrise$executeMidTickTasks();
-         }
-         // Paper end - rewrite chunk system
-@@ -1710,6 +1734,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1710,6 +1722,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      }
  
      private void addPlayer(final ServerPlayer player) {
@@ -540,7 +530,7 @@ index 66bca6ce0b1f51a3782f675f186908b9d5348b29..3acd1430fe15c9a87191c826d027c13b
          Entity existing = this.getEntity(player.getUUID());
          if (existing != null) {
              LOGGER.warn("Force-added player with duplicate UUID {}", player.getUUID());
-@@ -1722,7 +1747,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1722,7 +1735,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      // CraftBukkit start
      private boolean addEntity(final Entity entity, final org.bukkit.event.entity.CreatureSpawnEvent.@Nullable SpawnReason spawnReason) {
@@ -1032,7 +1022,7 @@ index 356ffccf1c1c406566d9f052e18270471cad67f3..a449005d04f208a62c80f8163f0543f2
  
              DataComponentPatch newPatch = this.components.asPatch();
 diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
-index 7de7a708b8ccdca2dc94de05e354957372c6480b..8a5861189ba24b02fcac7d935468a9f7ecbcb8ea 100644
+index 7de7a708b8ccdca2dc94de05e354957372c6480b..818239bf2afae94f5006cb5f48cb7686f1ce64d1 100644
 --- a/net/minecraft/world/level/Level.java
 +++ b/net/minecraft/world/level/Level.java
 @@ -178,6 +178,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
@@ -1059,27 +1049,7 @@ index 7de7a708b8ccdca2dc94de05e354957372c6480b..8a5861189ba24b02fcac7d935468a9f7
          // CraftBukkit start - tree generation
          if (this.captureTreeGeneration) {
              // Paper start - Protect Bedrock and End Portal/Frames from being destroyed
-@@ -1564,7 +1567,10 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
-             } else if (tickBlockEntities && this.shouldTickBlocksAt(ticker.getPos())) {
-                 ticker.tick();
-                 // Paper start - rewrite chunk system
--                if ((++tickedEntities & 7) == 0) {
-+                // Leaf start - SparklyPaper - parallel world ticking (only run mid-tick at the end of each tick / fixes concurrency bugs related to executeMidTickTasks)
-+                ++tickedEntities;
-+                if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && (tickedEntities & 7) == 0) {
-+                    // Leaf end - SparklyPaper - parallel world ticking (only run mid-tick at the end of each tick / fixes concurrency bugs related to executeMidTickTasks)
-                     ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemLevel)(Level)(Object)this).moonrise$midTickTasks();
-                 }
-                 // Paper end - rewrite chunk system
-@@ -1586,6 +1592,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
-             entity.discard(org.bukkit.event.entity.EntityRemoveEvent.Cause.DISCARD); // Gale - Airplane - remove lambda from ticking guard - diff on change ServerLevel#tick
-             // Paper end - Prevent block entity and entity crashes
-         }
-+        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) // Leaf - SparklyPaper - parallel world ticking (only run mid-tick at the end of each tick / fixes concurrency bugs related to executeMidTickTasks)
-         this.moonrise$midTickTasks(); // Paper - rewrite chunk system // Gale - Airplane - remove lambda from ticking guard - diff on change ServerLevel#tick
-     }
- 
-@@ -1737,6 +1744,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -1737,6 +1740,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
  
      @Override
      public @Nullable BlockEntity getBlockEntity(final BlockPos pos) {
@@ -1087,7 +1057,7 @@ index 7de7a708b8ccdca2dc94de05e354957372c6480b..8a5861189ba24b02fcac7d935468a9f7
          // Paper start - Perf: Optimize capturedTileEntities lookup
          net.minecraft.world.level.block.entity.BlockEntity blockEntity;
          if (!this.capturedBlockEntities.isEmpty() && (blockEntity = this.capturedBlockEntities.get(pos)) != null) {
-@@ -1753,6 +1761,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -1753,6 +1757,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
      }
  
      public void setBlockEntity(final BlockEntity blockEntity) {
@@ -1095,7 +1065,7 @@ index 7de7a708b8ccdca2dc94de05e354957372c6480b..8a5861189ba24b02fcac7d935468a9f7
          BlockPos pos = blockEntity.getBlockPos();
          if (this.isInValidBounds(pos)) {
              // CraftBukkit start
-@@ -1825,6 +1834,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -1825,6 +1830,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
  
      @Override
      public List<Entity> getEntities(final @Nullable Entity except, final AABB bb, final Predicate<? super Entity> selector) {
