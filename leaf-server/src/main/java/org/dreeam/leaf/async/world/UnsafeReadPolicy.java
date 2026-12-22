@@ -6,7 +6,6 @@ import java.util.Locale;
 
 public enum UnsafeReadPolicy {
     STRICT,
-    BUFFERED,
     DISABLED;
 
     public static UnsafeReadPolicy fromString(String readPolicy) {
