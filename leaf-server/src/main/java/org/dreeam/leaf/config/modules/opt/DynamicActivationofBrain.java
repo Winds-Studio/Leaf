@@ -77,6 +77,7 @@ public class DynamicActivationofBrain implements ConfigModule {
     @Override
     public void onLoaded() {
         startDistanceSquared = startDistance * startDistance;
+        maximumActivationPrio = Math.max(1, maximumActivationPrio);
     }
 
     @Override

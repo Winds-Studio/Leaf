@@ -7,6 +7,7 @@ import org.dreeam.leaf.config.annotations.*;
 public class DespawnTime implements ConfigModule {
 
     @Experimental
+    @HotReloadUnsupported
     @ConfigInfo(name = "proactive-weak-loading-despawn", comments = {
         """
             Proactive despawn check for weak-loaded entities.

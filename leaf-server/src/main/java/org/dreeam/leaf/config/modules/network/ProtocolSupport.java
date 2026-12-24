@@ -60,7 +60,7 @@ public class ProtocolSupport implements ConfigModule {
 
     @Override
     public void onLoaded() {
-        org.leavesmc.leaves.protocol.syncmatica.SyncmaticaProtocol.init(syncmaticaProtocol);
+        //org.leavesmc.leaves.protocol.syncmatica.SyncmaticaProtocol.init(syncmaticaProtocol); // TODO: Wait for Leaves
 
         if (doABarrelRollProtocol) {
             DoABarrelRollProtocol.init(

@@ -15,7 +15,7 @@ public class AsyncPathfinding implements ConfigModule {
     public static int rawMaxThreads = 0;
 
     @ConfigInfo(name = "keepalive")
-    public static int keepalive = 60;
+    public static int keepalive = 0;
 
     @ConfigInfo(name = "queue-size")
     public static int rawQueueSize = 0;

@@ -16,6 +16,7 @@ import org.dreeam.leaf.config.annotations.*;
 public class SparklyPaperParallelWorldTicking implements ConfigModule {
 
     @Experimental
+    @Deprecated(forRemoval = true)
     @ConfigInfo(name = "enabled")
     public static boolean enabled = false;
 
