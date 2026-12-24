@@ -27,7 +27,6 @@ public class Knockback implements ConfigModule {
     @ConfigInfo(name = "old-blast-protection-explosion-knockback")
     public static boolean oldBlastProtectionKnockbackBehavior = false;
 
-    @HotReloadUnsupported
     @ConfigInfo(name = "use-legacy-tracker-ticking")
     public static boolean useLegacyTrackerTicking =  false;
 }
