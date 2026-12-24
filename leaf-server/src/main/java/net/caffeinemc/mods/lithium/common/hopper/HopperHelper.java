@@ -84,6 +84,56 @@ public class HopperHelper {
         return false;
     }
 
+    // Leaf start - Respect hopper-amount in cached transfers
+    /** Moves up to amount items, visiting each eligible destination slot at most once. */
+    public static int tryMoveItems(Container to, ItemStack stack, @Nullable Direction fromDirection, int amount) {
+        final int limit = Math.min(amount, stack.getCount());
+        if (limit <= 0) {
+            return 0;
+        }
+        if (limit == 1) {
+            return tryMoveSingleItem(to, stack, fromDirection) ? 1 : 0;
+        }
+        return tryMoveBulkItems(to, stack, fromDirection, limit);
+    }
+
+    private static int tryMoveBulkItems(Container to, ItemStack stack, @Nullable Direction fromDirection, int limit) {
+        // Preserve Lithium's insertion-check contract without copying the source stack for ordinary containers.
+        final ItemStack transferChecker = to.lithium$itemInsertionTestRequiresStackSize1() ? stack.copyWithCount(1) : stack;
+        final WorldlyContainer sided = to instanceof WorldlyContainer worldly ? worldly : null;
+        final int[] slots = sided != null && fromDirection != null ? sided.getSlotsForFace(fromDirection) : null;
+        final int size = slots != null ? slots.length : to.getContainerSize();
+        int remaining = limit;
+        for (int i = 0; i < size && remaining > 0 && !stack.isEmpty(); ++i) {
+            final int slot = slots != null ? slots[i] : i;
+            remaining -= tryMoveItems(to, sided, stack, transferChecker, slot, fromDirection, remaining);
+        }
+        return limit - remaining;
+    }
+
+    private static int tryMoveItems(Container to, @Nullable WorldlyContainer sided, ItemStack stack, ItemStack transferChecker,
+                                    int slot, @Nullable Direction fromDirection, int remaining) {
+        final ItemStack destinationStack = to.getItem(slot);
+        final boolean empty = destinationStack.isEmpty();
+        if (!empty && !ItemStack.isSameItemSameComponents(destinationStack, stack)) {
+            return 0;
+        }
+        final int space = to.getMaxStackSize(stack) - destinationStack.getCount();
+        final int count = Math.min(Math.min(remaining, space), stack.getCount());
+        if (count <= 0 || !to.canPlaceItem(slot, transferChecker) ||
+            (sided != null && !sided.canPlaceItemThroughFace(slot, transferChecker, fromDirection))) {
+            return 0;
+        }
+        if (empty) {
+            to.setItem(slot, stack.split(count));
+        } else {
+            stack.shrink(count);
+            destinationStack.grow(count);
+        }
+        return count;
+    }
+    // Leaf end - Respect hopper-amount in cached transfers
+
     private static int calculateReducedSignalStrength(float contentWeight, int inventorySize, int inventoryMaxCountPerStack, int numOccupiedSlots, int itemStackCount, int itemStackMaxCount) {
         //contentWeight adaption can include rounding error for non-power of 2 max stack sizes, which do not exist in vanilla anyways
         int maxStackSize = Math.min(inventoryMaxCountPerStack, itemStackMaxCount);
