@@ -48,7 +48,7 @@ public class DynamicActivationofBrain implements ConfigModule {
         """
             最远处的实体每隔多少刻tick一次"""
     })
-    public static int maximumActivationPrio = 20;
+    public static int rawMaximumActivationPrio = 20;
 
     @ConfigInfo(name = "activation-dist-mod", comments = {
         """
@@ -59,7 +59,6 @@ public class DynamicActivationofBrain implements ConfigModule {
     })
     public static double activationDistanceMod = 8.0;
 
-    @HotReloadUnsupported
     @ConfigInfo(name = "blacklisted-entities", comments = {
         "A list of entities to ignore for activation",
         "不会被 DAB 影响的实体列表"
@@ -73,11 +72,12 @@ public class DynamicActivationofBrain implements ConfigModule {
     ));
 
     public static @DoNotLoad double startDistanceSquared;
+    public static @DoNotLoad int maximumActivationPrio;
 
     @Override
     public void onLoaded() {
         startDistanceSquared = startDistance * startDistance;
-        maximumActivationPrio = Math.max(1, maximumActivationPrio);
+        maximumActivationPrio = Math.max(1, rawMaximumActivationPrio);
     }
 
     @Override

@@ -15,6 +15,7 @@ import org.dreeam.leaf.config.modules.misc.ConnectionMessage;
 import org.dreeam.leaf.config.modules.misc.RegionFormatConfig;
 import org.dreeam.leaf.config.modules.misc.ServerGui;
 import org.dreeam.leaf.config.modules.misc.VanillaUsernameCheck;
+import org.dreeam.leaf.config.modules.opt.DynamicActivationofBrain;
 import org.dreeam.leaf.config.modules.opt.FastRNG;
 import org.dreeam.leaf.config.modules.opt.ThrottleNaturalMobSpawning;
 import org.junit.jupiter.api.Test;
@@ -236,6 +237,33 @@ class ConfigModuleCallbackTest {
         assertTrue(VanillaUsernameCheck.rawRemoveAllCheck);
         assertFalse(VanillaUsernameCheck.removeAllCheck);
         assertTrue(VanillaUsernameCheck.shouldSkipNonPlayerNameCheck());
+    }
+
+    @Test
+    void invalidUsernameRegexFallsBackToTheDefault() throws Exception {
+        resetSnapshots();
+        VanillaUsernameCheck module = new VanillaUsernameCheck();
+        String defaultRegex = "^[a-zA-Z0-9_.]*$";
+        bind(module, load("misc:\n  vanilla-username-check:\n    username-regex: '^custom$'\n"));
+        assertEquals("^custom$", VanillaUsernameCheck.usernameRegex.pattern());
+
+        reload(module, load("misc:\n  vanilla-username-check:\n    username-regex: '['\n"));
+        assertEquals(defaultRegex, VanillaUsernameCheck.usernameRegex.pattern());
+        bind(module, load("misc:\n  vanilla-username-check:\n    username-regex: '" + defaultRegex + "'\n"));
+    }
+
+    @Test
+    void dabKeepsMaxTickFreqOption() throws Exception {
+        int raw = DynamicActivationofBrain.rawMaximumActivationPrio;
+        int prio = DynamicActivationofBrain.maximumActivationPrio;
+        try {
+            bind(new DynamicActivationofBrain(), load("performance:\n  dab:\n    max-tick-freq: 0\n"));
+            assertEquals(0, DynamicActivationofBrain.rawMaximumActivationPrio);
+            assertEquals(1, DynamicActivationofBrain.maximumActivationPrio);
+        } finally {
+            DynamicActivationofBrain.rawMaximumActivationPrio = raw;
+            DynamicActivationofBrain.maximumActivationPrio = prio;
+        }
     }
 
     @Test

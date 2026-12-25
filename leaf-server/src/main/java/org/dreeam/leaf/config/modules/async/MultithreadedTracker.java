@@ -17,8 +17,9 @@ import org.dreeam.leaf.config.annotations.*;
 })
 public class MultithreadedTracker implements ConfigModule {
 
+    @Experimental
     @ConfigInfo(name = "enabled")
-    public static @Experimental boolean enabled = false;
+    public static boolean enabled = false;
 
     @ConfigInfo(name = "threads")
     public static int rawThreads = 0;

@@ -4,21 +4,29 @@ import io.github.classgraph.ClassGraph;
 import io.github.classgraph.ClassInfo;
 import io.github.classgraph.ScanResult;
 import io.github.thatsmusic99.configurationmaster.api.ConfigFile;
+import org.dreeam.leaf.config.LeafConfig;
 import org.dreeam.leaf.config.LogCapture;
+import org.dreeam.leaf.config.WorldConfigModule;
+import org.dreeam.leaf.config.annotations.ConfigInfo;
 import org.dreeam.leaf.config.migration.ConfigMigrationContext.Scope;
+import org.dreeam.leaf.config.modules.network.OptimizeNonFlushPacketSending;
 import org.dreeam.leaf.config.modules.opt.OptimizeBlockEntities;
+import org.dreeam.leaf.config.util.ConfigPaths;
 import org.dreeam.leaf.config.util.ConfigVersion;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -114,6 +122,38 @@ class LeafConfigMigrationTest {
                 }
             }
         }
+    }
+
+    /** A value that is moved to a path no module reads is lost. */
+    @Test
+    void declaredMigrationsEndAtAnExistingOption() throws Exception {
+        Set<Endpoint> options = new HashSet<>();
+        for (Class<?> module : LeafConfig.getClasses("org.dreeam.leaf.config.modules")) {
+            Scope scope = WorldConfigModule.class.isAssignableFrom(module) ? Scope.WORLD_DEFAULTS : Scope.GLOBAL;
+            for (Field field : module.getDeclaredFields()) {
+                if (field.isAnnotationPresent(ConfigInfo.class)) {
+                    options.add(new Endpoint(scope, ConfigPaths.fieldPath(module, field)));
+                }
+            }
+        }
+
+        List<ConfigMigrationContext.Operation> operations = LeafConfigMigration.collect(OLD, realModules()).operations();
+        Set<Endpoint> sources = new HashSet<>();
+        for (ConfigMigrationContext.Operation operation : operations) {
+            sources.add(new Endpoint(operation.source(), operation.oldPath()));
+        }
+        for (ConfigMigrationContext.Operation operation : operations) {
+            Endpoint target = new Endpoint(operation.target(), operation.newPath());
+            // The target of a chained migration is the source of the next one
+            assertTrue(options.contains(target) || sources.contains(target), "No option at the target of " + operation);
+        }
+    }
+
+    @Test
+    void nonFlushPacketSendingKeepsItsValueFrom30() throws Exception {
+        ConfigFile global = load("network:\n  OptimizeNonFlushPacketSending: true\n");
+        LeafConfigMigration.migrate(global, load(""), List.of(OptimizeNonFlushPacketSending.class), ConfigVersion.parse("3.0"), ConfigVersion.parse("3.0"));
+        assertEquals(true, global.get("network.optimize-non-flush-packet-sending"));
     }
 
     @Test

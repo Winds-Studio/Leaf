@@ -30,8 +30,8 @@ public class OptimizeNonFlushPacketSending implements ConfigModule {
     public static void migrate(ConfigMigrationContext migrations) {
         if (migrations.isBefore("3.1")) {
             migrations.migrate(
-                ConfigMigrationContext.Scope.GLOBAL, "performance.OptimizeNonFlushPacketSending",
-                ConfigMigrationContext.Scope.GLOBAL, "performance.optimize-non-flush-packet-sending"
+                ConfigMigrationContext.Scope.GLOBAL, "network.OptimizeNonFlushPacketSending",
+                ConfigMigrationContext.Scope.GLOBAL, "network.optimize-non-flush-packet-sending"
             );
         }
     }

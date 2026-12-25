@@ -8,6 +8,8 @@ import java.util.regex.Pattern;
 @ConfigClassInfo(category = ConfigCategory.MISC, name = "vanilla-username-check")
 public class VanillaUsernameCheck implements ConfigModule {
 
+    private static final String DEFAULT_USERNAME_REGEX = "^[a-zA-Z0-9_.]*$";
+
     @ConfigInfo(name = "remove-all-check", comments = {
         """
             Remove Vanilla username check,
@@ -30,6 +32,7 @@ public class VanillaUsernameCheck implements ConfigModule {
     })
     public static boolean enforceSkullValidation = true;
 
+    @Experimental
     @ConfigInfo(name = "allow-old-players-join", comments = {
         """
             Allow old players to join the server after the username regex is changed,
@@ -38,7 +41,7 @@ public class VanillaUsernameCheck implements ConfigModule {
             允许老玩家加入修改用户名验证正则后的服务器,
             即使他们的用户名不满足修改后的正则."""
     })
-    public static @Experimental boolean allowOldPlayersJoin = false;
+    public static boolean allowOldPlayersJoin = false;
 
     @ConfigInfo(name = "use-username-regex", comments = {
         """
@@ -60,9 +63,9 @@ public class VanillaUsernameCheck implements ConfigModule {
             指定允许在用户名中使用的字符.
             默认: ^[a-zA-Z0-9_.]*$"""
     })
-    private static String rawUsernameRegexString = "^[a-zA-Z0-9_.]*$";
+    private static String rawUsernameRegexString = DEFAULT_USERNAME_REGEX;
 
-    public static @DoNotLoad Pattern usernameRegex;
+    public static @DoNotLoad Pattern usernameRegex = Pattern.compile(DEFAULT_USERNAME_REGEX);
     public static @DoNotLoad boolean removeAllCheck = false;
 
     // helper
@@ -77,6 +80,7 @@ public class VanillaUsernameCheck implements ConfigModule {
                 usernameRegex = Pattern.compile(rawUsernameRegexString);
             } catch (Exception e) {
                 LeafConfig.LOGGER.error("Invalid username regex {} found, falling back to default.", rawUsernameRegexString, e);
+                usernameRegex = Pattern.compile(DEFAULT_USERNAME_REGEX);
             }
         }
 
