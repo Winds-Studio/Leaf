@@ -108,7 +108,6 @@ public class LeafServerConfigProvider extends ServerConfigProvider {
             .put("paper.yml", YamlConfigParser.INSTANCE)
             .put("paper/", SplitYamlConfigParser.INSTANCE)
             .put("purpur.yml", YamlConfigParser.INSTANCE)
-            .put("pufferfish.yml", YamlConfigParser.INSTANCE)
             .put("leaf/", SplitYamlConfigParser.INSTANCE); // Leaf configurations
 
         for (String config : getSystemPropertyList("spark.serverconfigs.extra")) {
