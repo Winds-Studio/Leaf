@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Atila Pandzhar <8682398+atilapan@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:14:10 +0200
+Subject: [PATCH] Honor hopper-amount in cached Lithium transfers
+
+Use the configured batch size for both push and pull. Keep the single-item path, restore partial extractions, and use the Paper transfer logic for move events.
+
+diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+index a7f196a75e85337e05fe09253acee1dc6a92186b..73341e30d0d9f6b5407fb53cb958fd29892e3bb8 100644
+--- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+@@ -271,36 +271,13 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             final ItemStack item = hopper.getItem(i);
+             if (!item.isEmpty()) {
+                 foundItem = true;
+-                ItemStack origItemStack = item;
+-                ItemStack movedItem = origItemStack;
+-
+-                final int originalItemCount = origItemStack.getCount();
+-                final int movedItemCount = Math.min(level.spigotConfig.hopperAmount, originalItemCount);
+-                origItemStack.setCount(movedItemCount);
+-
+-                // We only need to fire the event once to give protection plugins a chance to cancel this event
+-                // Because nothing uses getItem, every event call should end up the same result.
+-                if (!shouldSkipPushModeEventFire()) { // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
+-                    movedItem = callPushMoveEvent(destination, movedItem, hopper);
+-                    if (movedItem == null) { // cancelled
+-                        origItemStack.setCount(originalItemCount);
+-                        return false;
+-                    }
++                final Boolean result = hopperPushSlot(level, destination, direction, hopper, i, item);
++                if (result == null) {
++                    return false;
+                 }
+-
+-                final ItemStack remainingItem = addItem(hopper, destination, movedItem, direction);
+-                final int remainingItemCount = remainingItem.getCount();
+-                if (remainingItemCount != movedItemCount) {
+-                    origItemStack = origItemStack.copy(true);
+-                    origItemStack.setCount(originalItemCount);
+-                    if (!origItemStack.isEmpty()) {
+-                        origItemStack.setCount(originalItemCount - movedItemCount + remainingItemCount);
+-                    }
+-                    hopper.setItem(i, origItemStack);
+-                    destination.setChanged();
++                if (result) {
+                     return true;
+                 }
+-                origItemStack.setCount(originalItemCount);
+             }
+         }
+         if (foundItem && level.paperConfig().hopper.cooldownWhenFull) { // Inventory was full - cooldown
+@@ -309,6 +286,39 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         return false;
+     }
+ 
++    // Leaf - Share Paper's event-aware transfer transaction with the cached Lithium path.
++    private static @Nullable Boolean hopperPushSlot(final Level level, final Container destination, final Direction direction,
++                                                     final HopperBlockEntity hopper, final int slot, ItemStack origItemStack) {
++        ItemStack movedItem = origItemStack;
++        final int originalItemCount = origItemStack.getCount();
++        final int movedItemCount = Math.min(level.spigotConfig.hopperAmount, originalItemCount);
++        origItemStack.setCount(movedItemCount);
++
++        // We only need to fire the event once to give protection plugins a chance to cancel this event.
++        if (!shouldSkipPushModeEventFire()) {
++            movedItem = callPushMoveEvent(destination, movedItem, hopper);
++            if (movedItem == null) {
++                origItemStack.setCount(originalItemCount);
++                return null;
++            }
++        }
++
++        final ItemStack remainingItem = addItem(hopper, destination, movedItem, direction);
++        final int remainingItemCount = remainingItem.getCount();
++        if (remainingItemCount != movedItemCount) {
++            origItemStack = origItemStack.copy(true);
++            origItemStack.setCount(originalItemCount);
++            if (!origItemStack.isEmpty()) {
++                origItemStack.setCount(originalItemCount - movedItemCount + remainingItemCount);
++            }
++            hopper.setItem(slot, origItemStack);
++            destination.setChanged();
++            return true;
++        }
++        origItemStack.setCount(originalItemCount);
++        return false;
++    }
++
+     private static boolean hopperPull(final Level level, final Hopper hopper, final Container container, ItemStack origItemStack, final int i) {
+         ItemStack movedItem = origItemStack;
+         final int originalItemCount = origItemStack.getCount();
+@@ -1551,6 +1561,12 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             return null;
+         }
+ 
++        final int hopperAmount = world.spigotConfig.hopperAmount;
++        if (hopperAmount <= 0) {
++            return false;
++        }
++        final boolean singleItemTransfer = hopperAmount == 1;
++
+         net.caffeinemc.mods.lithium.common.hopper.LithiumStackList hopperStackList = net.caffeinemc.mods.lithium.common.hopper.InventoryHelper.getLithiumStackList(hopperBlockEntity);
+         if (hopperBlockEntity.insertInventory == insertInventory && hopperStackList.getModCount() == hopperBlockEntity.myModCountAtLastInsert) {
+             if (hopperBlockEntity.insertStackList != null && hopperBlockEntity.insertStackList.getModCount() == hopperBlockEntity.insertStackListModCount) {
+@@ -1559,49 +1575,61 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             }
+         }
+ 
+-        boolean insertInventoryWasEmptyHopperNotDisabled = insertInventory instanceof HopperBlockEntity hopperInv &&
+-            !hopperInv.isOnCustomCooldown() && hopperBlockEntity.insertStackList != null &&
+-            hopperBlockEntity.insertStackList.getOccupiedSlots() == 0;
+-
+-        boolean insertInventoryHandlesModdedCooldown =
+-            insertInventory.canReceiveTransferCooldown() &&
+-                hopperBlockEntity.insertStackList != null ?
+-                hopperBlockEntity.insertStackList.getOccupiedSlots() == 0 :
+-                insertInventory.isEmpty();
++        final boolean receivesModdedCooldown = insertInventory.canReceiveTransferCooldown();
++        final boolean insertInventoryWasEmpty = (insertInventory instanceof HopperBlockEntity || receivesModdedCooldown) &&
++            (hopperBlockEntity.insertInventory == insertInventory && hopperBlockEntity.insertStackList != null
++                ? hopperBlockEntity.insertStackList.getOccupiedSlots() == 0 : insertInventory.isEmpty());
++        final boolean insertInventoryWasEmptyHopperNotDisabled = insertInventoryWasEmpty &&
++            insertInventory instanceof HopperBlockEntity hopperInv && !hopperInv.isOnCustomCooldown();
+ 
+         setSkipPushModeEventFire(shouldSkipHopperEvents()); // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
+         final long disallowedSlots = callPrepareTransferEvent(world, hopperBlockEntity, insertInventory, true); // Paper - Add PrepareHopperTransferEvent
+-        //noinspection ConstantConditions
+-        if (!(hopperBlockEntity.insertInventory == insertInventory && hopperBlockEntity.insertStackList.getFullSlots() == hopperBlockEntity.insertStackList.size())) {
++        if (!(hopperBlockEntity.insertInventory == insertInventory && hopperBlockEntity.insertStackList != null &&
++            hopperBlockEntity.insertStackList.getFullSlots() == hopperBlockEntity.insertStackList.size())) {
+             Direction fromDirection = hopperBlockEntity.facing.getOpposite();
+             int size = hopperStackList.size();
+             for (int i = 0; i < size; ++i) {
+                 if (isSlotDisallowed(disallowedSlots, i)) continue; // Paper - Add PrepareHopperTransferEvent
+-                ItemStack transferStack = hopperStackList.get(i);
+-                if (!transferStack.isEmpty()) {
+-                    if (!shouldSkipPushModeEventFire() && canTakeItemFromContainer(insertInventory, hopperBlockEntity, transferStack, i, Direction.DOWN)) { // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
+-                        transferStack = callPushMoveEvent(insertInventory, transferStack, hopperBlockEntity);
+-                        if (transferStack == null) { // cancelled
+-                            break;
+-                        }
++                final ItemStack transferStack = hopperStackList.get(i);
++                if (transferStack.isEmpty()) {
++                    continue;
++                }
++
++                // Leaf - Use Paper's transaction when listeners can modify or cancel the transfer.
++                final boolean eventAware = !shouldSkipPushModeEventFire();
++                if (eventAware) {
++                    final Boolean result = hopperPushSlot(world, insertInventory, fromDirection, hopperBlockEntity, i, transferStack);
++                    if (result == null) {
++                        return false;
+                     }
+-                    boolean transferSuccess = net.caffeinemc.mods.lithium.common.hopper.HopperHelper.tryMoveSingleItem(insertInventory, transferStack, fromDirection);
+-                    if (transferSuccess) {
+-                        if (insertInventoryWasEmptyHopperNotDisabled) {
+-                            HopperBlockEntity receivingHopper = (HopperBlockEntity) insertInventory;
+-                            int k = 8;
+-                            if (receivingHopper.tickedGameTime >= hopperBlockEntity.tickedGameTime) {
+-                                k = 7;
+-                            }
+-                            receivingHopper.setCooldown(k);
+-                        }
+-                        if (insertInventoryHandlesModdedCooldown) {
+-                            insertInventory.setTransferCooldown(hopperBlockEntity.tickedGameTime);
+-                        }
+-                        insertInventory.setChanged();
+-                        return true;
++                    if (!result) {
++                        continue;
++                    }
++                } else {
++                    final boolean transferred = singleItemTransfer
++                        ? net.caffeinemc.mods.lithium.common.hopper.HopperHelper.tryMoveSingleItem(insertInventory, transferStack, fromDirection)
++                        : net.caffeinemc.mods.lithium.common.hopper.HopperHelper.tryMoveItems(insertInventory, transferStack, fromDirection, hopperAmount) > 0;
++                    if (!transferred) {
++                        continue;
++                    }
++                }
++
++                // Paper already applied the receiving hopper's cooldown on the event-aware path.
++                if (!eventAware && insertInventoryWasEmptyHopperNotDisabled) {
++                    HopperBlockEntity receivingHopper = (HopperBlockEntity) insertInventory;
++                    int cooldown = receivingHopper.level.spigotConfig.hopperTransfer;
++                    if (receivingHopper.tickedGameTime >= hopperBlockEntity.tickedGameTime) {
++                        --cooldown;
+                     }
++                    receivingHopper.setCooldown(cooldown);
++                }
++                if (receivesModdedCooldown && insertInventoryWasEmpty) {
++                    insertInventory.setTransferCooldown(hopperBlockEntity.tickedGameTime);
+                 }
++                if (!eventAware) {
++                    insertInventory.setChanged();
++                }
++                return true;
+             }
+         }
+         hopperBlockEntity.myModCountAtLastInsert = hopperStackList.getModCount();
+@@ -1620,6 +1648,12 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             return null; //from inventory is not an optimized inventory, vanilla fallback
+         }
+ 
++        final int hopperAmount = world.spigotConfig.hopperAmount;
++        if (hopperAmount <= 0) {
++            return false;
++        }
++        final boolean singleItemTransfer = hopperAmount == 1;
++
+         net.caffeinemc.mods.lithium.common.hopper.LithiumStackList hopperStackList = net.caffeinemc.mods.lithium.common.hopper.InventoryHelper.getLithiumStackList(hopperBlockEntity);
+         net.caffeinemc.mods.lithium.common.hopper.LithiumStackList fromStackList = hopperBlockEntity.extractStackList;
+ 
+@@ -1637,35 +1671,45 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         int fromSize = availableSlots != null ? availableSlots.length : from.getContainerSize();
+         final long disallowedSlots = callPrepareTransferEvent(world, from, to, false); // Paper - Add PrepareHopperTransferEvent
+         for (int i = 0; i < fromSize; i++) {
+-            if (isSlotDisallowed(disallowedSlots, i)) continue; // Paper - Add PrepareHopperTransferEvent
+             int fromSlot = availableSlots != null ? availableSlots[i] : i;
+-            ItemStack itemStack = fromStackList.get(fromSlot);
+-            if (!itemStack.isEmpty() && canTakeItemFromContainer(to, from, itemStack, fromSlot, Direction.DOWN)) {
+-                if (!shouldSkipPullModeEventFire()) { // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
+-                    itemStack = callPullMoveEvent(to, from, itemStack);
+-                    if (itemStack == null) { // cancelled
+-                        return true;
+-                    }
+-                }
+-                //calling removeStack is necessary due to its side effects (markDirty in LootableContainerBlockEntity)
+-                ItemStack takenItem = from.removeItem(fromSlot, 1);
+-                assert !takenItem.isEmpty();
+-                boolean transferSuccess = net.caffeinemc.mods.lithium.common.hopper.HopperHelper.tryMoveSingleItem(to, takenItem, null);
+-                if (transferSuccess) {
+-                    to.setChanged();
+-                    from.setChanged();
++            if (isSlotDisallowed(disallowedSlots, fromSlot)) continue; // Paper - Add PrepareHopperTransferEvent
++            final ItemStack itemStack = fromStackList.get(fromSlot);
++            if (itemStack.isEmpty() || !canTakeItemFromContainer(to, from, itemStack, fromSlot, Direction.DOWN)) {
++                continue;
++            }
++
++            // Leaf - Preserve Paper's bounded event stack, cancellation and replacement semantics.
++            if (!shouldSkipPullModeEventFire()) {
++                if (hopperPull(world, to, from, itemStack, fromSlot)) {
+                     return true;
+                 }
+-                //put the item back similar to vanilla
++                continue;
++            }
++
++            // Remove once to preserve container side effects, then move the batch in one destination scan.
++            final ItemStack takenItem = from.removeItem(fromSlot, singleItemTransfer ? 1 : Math.min(hopperAmount, itemStack.getCount()));
++            assert !takenItem.isEmpty();
++            if (singleItemTransfer && net.caffeinemc.mods.lithium.common.hopper.HopperHelper.tryMoveSingleItem(to, takenItem, null)) {
++                to.setChanged();
++                from.setChanged();
++                return true;
++            }
++            final int moved = singleItemTransfer ? 0 : net.caffeinemc.mods.lithium.common.hopper.HopperHelper.tryMoveItems(to, takenItem, null, hopperAmount);
++            if (!takenItem.isEmpty()) {
+                 ItemStack restoredStack = fromStackList.get(fromSlot);
+                 if (restoredStack.isEmpty()) {
+                     restoredStack = takenItem;
+                 } else {
+-                    restoredStack.grow(1);
++                    restoredStack.grow(takenItem.getCount());
+                 }
+-                //calling setStack is necessary due to its side effects (markDirty in LootableContainerBlockEntity)
++                // Restore only the uninserted remainder, retaining the container's setItem side effects.
+                 from.setItem(fromSlot, restoredStack);
+             }
++            if (moved > 0) {
++                to.setChanged();
++                from.setChanged();
++                return true;
++            }
+         }
+         hopperBlockEntity.myModCountAtLastExtract = hopperStackList.getModCount();
+         if (fromStackList != null) {
