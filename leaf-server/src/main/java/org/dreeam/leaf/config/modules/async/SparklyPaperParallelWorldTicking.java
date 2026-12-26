@@ -48,7 +48,7 @@ public class SparklyPaperParallelWorldTicking extends ConfigModule {
         // Transfer old config
         runAsyncTasksSync = globalConfig.getBoolean(basePath() + ".run-async-tasks-sync");
         if (runAsyncTasksSync != null && runAsyncTasksSync) {
-            LeafConfig.LOGGER.warn("The setting '{}.run-async-tasks-sync' is deprecated, removed automatically. Use 'async-unsafe-read-handling: BUFFERED' for buffered reads instead.", basePath());
+            LeafConfig.LOGGER.warn("The setting '{}.run-async-tasks-sync' is deprecated and removed automatically.", basePath());
         }
 
         if (enabled) {
