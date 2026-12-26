@@ -81,31 +81,37 @@ index f6491da4948060d587e208888a2ce1d8116a5c96..bcc9d940586c80602c61dfa421073df5
  
      // note: never call while inside the chunk system, this will absolutely break everything
 diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
-index d9065b1036718748e8649d3fe818493cdf4f57ed..2da359a5f41f087fc5d601cb58aeed17eeee6c01 100644
+index 0c2fb716395074db37f9adef4a2f6fb7995e2898..12823ce7bacb19b3e9cb8810379c2713d0f19e2e 100644
 --- a/net/minecraft/server/MinecraftServer.java
 +++ b/net/minecraft/server/MinecraftServer.java
-@@ -1952,6 +1952,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
-                 serverLevelTickingSemaphore.acquire();
-                 tasks.add(
-                     level.tickExecutor.submit(() -> {
-+                        level.getChunkSource().fullChunksNonSync.setThread(); // Leaf - thread unsafe chunk map
-+                        level.moonrise$getChunkTaskScheduler().chunkHolderManager.chunkHoldersNoSync.setThread(); // Leaf - thread unsafe chunk map
-                         ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread currentThread = (ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread) Thread.currentThread();
-                         currentThread.currentTickingServerLevel = level;
-                         currentThread.skipHopperEvents = skipHopperEvents; // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-@@ -1969,8 +1971,10 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
-             profiler.pop();
-             profiler.pop();
-         }
--            while (!tasks.isEmpty()) {
--                tasks.poll().get();
-+            while (tasks != null && !tasks.isEmpty()) { // Leaf - Avoid allocating world tick queue without PWT
-+                final ServerLevel serverLevel = tasks.poll().get(); // Leaf - thread unsafe chunk map
-+                serverLevel.getChunkSource().fullChunksNonSync.setThread(); // Leaf - thread unsafe chunk map
-+                serverLevel.moonrise$getChunkTaskScheduler().chunkHolderManager.chunkHoldersNoSync.setThread(); // Leaf - thread unsafe chunk map
+@@ -501,11 +501,18 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         return this.pwt$submitOrder;
+     }
+ 
++    // Executor submission and Future.get() publish the two non-thread-safe caches together.
++    private static void pwt$bindChunkCaches(final ServerLevel level) {
++        level.getChunkSource().fullChunksNonSync.setThread();
++        level.moonrise$getChunkTaskScheduler().chunkHolderManager.chunkHoldersNoSync.setThread();
++    }
++
+     private java.util.concurrent.Future<ServerLevel> pwt$submitLevelTick(final ServerLevel level, final BooleanSupplier haveTime, final boolean skipHopperEvents) throws InterruptedException {
+         this.serverLevelTickingSemaphore.acquire();
+         try {
+             return level.tickExecutor.submit(() -> {
+                 try {
++                    pwt$bindChunkCaches(level);
+                     final var thread = (ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread) Thread.currentThread();
+                     thread.currentTickingServerLevel = level;
+                     thread.skipHopperEvents = skipHopperEvents;
+@@ -1974,7 +1981,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 profiler.pop();
              }
-         } catch (java.lang.InterruptedException | java.util.concurrent.ExecutionException e) {
-             throw new RuntimeException(e); // Propagate exception
+             for (int i = 0; i < this.pwt$pendingTicks.size(); ++i) {
+-                this.pwt$pendingTicks.get(i).get();
++                pwt$bindChunkCaches(this.pwt$pendingTicks.get(i).get());
+             }
+         } catch (InterruptedException | java.util.concurrent.ExecutionException e) {
+             throw new RuntimeException(e);
 diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
 index 4a7931b500e8b7691a0bebf98e2b9e84c5185a94..1a2b83d61346fce3bc37a7a4bfd0cca4fd06c8ae 100644
 --- a/net/minecraft/server/level/ServerChunkCache.java
