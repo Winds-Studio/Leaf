@@ -1,28 +1,28 @@
 package org.dreeam.leaf.config.modules.misc;
 
-import org.dreeam.leaf.config.ConfigCategory;
-import org.dreeam.leaf.config.ConfigModule;
+import org.dreeam.leaf.config.*;
+import org.dreeam.leaf.config.annotations.*;
 
 import java.util.Locale;
 
-public class ServerGui extends ConfigModule {
+@ConfigClassInfo(category = ConfigCategory.MISC, name = "gui")
+public class ServerGui implements ConfigModule {
 
-    public static String theme = "system";
+    @ConfigInfo(name = "theme", comments = {
+        "GUI theme: system, dark, or light.",
+        "GUI 主题：system 跟随系统，dark 强制深色，light 强制浅色。"
+    })
+    public static String rawTheme = "system";
 
-    public String basePath() {
-        return ConfigCategory.MISC.basePath() + ".gui";
-    }
+    public static @DoNotLoad String theme = "system";
 
     @Override
     public void onLoaded() {
-        globalConfig.addCommentRegionBased(basePath() + ".theme", """
-                GUI theme: system, dark, or light.""", """
-                GUI 主题：system 跟随系统，dark 强制深色，light 强制浅色。""");
-        String configuredTheme = globalConfig.getString(basePath() + ".theme", "system").trim().toLowerCase(Locale.ROOT);
+        String configuredTheme = rawTheme.trim().toLowerCase(Locale.ROOT);
         theme = switch (configuredTheme) {
             case "system", "dark", "light" -> configuredTheme;
             default -> {
-                LOGGER.warn("Unknown GUI theme '{}', using system. Expected system, dark, or light.", configuredTheme);
+                LeafConfig.LOGGER.warn("Unknown GUI theme '{}', using system. Expected system, dark, or light.", configuredTheme);
                 yield "system";
             }
         };
