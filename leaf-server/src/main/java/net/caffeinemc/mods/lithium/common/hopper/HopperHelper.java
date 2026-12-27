@@ -25,7 +25,6 @@ import net.minecraft.world.Container;
 import net.minecraft.world.WorldlyContainer;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BaseContainerBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
@@ -38,50 +37,34 @@ import java.util.Map;
 
 public class HopperHelper {
 
-    public static boolean tryMoveSingleItem(Container to, ItemStack stack, @Nullable Direction fromDirection) {
-        ItemStack transferChecker;
-        if (to.lithium$itemInsertionTestRequiresStackSize1()) {
-            transferChecker = stack.copy();
-            transferChecker.setCount(1);
-        } else {
-            transferChecker = stack;
-        }
-
-        WorldlyContainer toSided = to instanceof WorldlyContainer ? ((WorldlyContainer) to) : null;
-        if (toSided != null && fromDirection != null) {
-            int[] slots = toSided.getSlotsForFace(fromDirection);
-
-            for (int slotIndex = 0; slotIndex < slots.length; ++slotIndex) {
-                if (tryMoveSingleItem(to, toSided, stack, transferChecker, slots[slotIndex], fromDirection)) {
-                    return true; //caller needs to take the item from the original inventory and call to.markDirty()
-                }
+    public static boolean tryMoveItems(Container to, ItemStack stack, @Nullable Direction fromDirection, int amount) {
+        final int limit = Math.min(amount, stack.getCount());
+        final ItemStack transferChecker = to.lithium$itemInsertionTestRequiresStackSize1() ? stack.copyWithCount(1) : stack;
+        final WorldlyContainer sided = to instanceof WorldlyContainer worldly ? worldly : null;
+        final int[] slots = sided != null && fromDirection != null ? sided.getSlotsForFace(fromDirection) : null;
+        final int size = slots != null ? slots.length : to.getContainerSize();
+        int remaining = limit;
+        for (int i = 0; i < size && remaining > 0; i++) {
+            final int slot = slots != null ? slots[i] : i;
+            final ItemStack current = to.getItem(slot);
+            if (!to.canPlaceItem(slot, transferChecker) || (sided != null && !sided.canPlaceItemThroughFace(slot, transferChecker, fromDirection))) {
+                continue;
             }
-        } else {
-            int j = to.getContainerSize();
-            for (int slot = 0; slot < j; ++slot) {
-                if (tryMoveSingleItem(to, toSided, stack, transferChecker, slot, fromDirection)) {
-                    return true; //caller needs to take the item from the original inventory and call to.markDirty()
-                }
+            final int count = Math.min(remaining, to.getMaxStackSize(stack) - current.getCount());
+            if (count <= 0) {
+                continue;
             }
-        }
-        return false;
-    }
-
-    public static boolean tryMoveSingleItem(Container to, @Nullable WorldlyContainer toSided, ItemStack transferStack, ItemStack transferChecker, int targetSlot, @Nullable Direction fromDirection) {
-        ItemStack toStack = to.getItem(targetSlot);
-        if (to.canPlaceItem(targetSlot, transferChecker) && (toSided == null || toSided.canPlaceItemThroughFace(targetSlot, transferChecker, fromDirection))) {
-            int toCount;
-            if (toStack.isEmpty()) {
-                ItemStack singleItem = transferStack.split(1);
-                to.setItem(targetSlot, singleItem);
-                return true; //caller needs to call to.markDirty()
-            } else if (toStack.getMaxStackSize() > (toCount = toStack.getCount()) && to.getMaxStackSize() > toCount && ItemStack.isSameItemSameComponents(toStack, transferStack)) {
-                transferStack.shrink(1);
-                toStack.grow(1);
-                return true; //caller needs to call to.markDirty()
+            if (current.isEmpty()) {
+                to.setItem(slot, stack.split(count));
+            } else if (ItemStack.isSameItemSameComponents(current, stack)) {
+                stack.shrink(count);
+                current.grow(count);
+            } else {
+                continue;
             }
+            remaining -= count;
         }
-        return false;
+        return remaining < limit;
     }
 
     private static int calculateReducedSignalStrength(float contentWeight, int inventorySize, int inventoryMaxCountPerStack, int numOccupiedSlots, int itemStackCount, int itemStackMaxCount) {
@@ -152,21 +135,21 @@ public class HopperHelper {
         return blockInventory;
     }
 
-    public static void updateHopperOnUpdateSuppression(Level level, BlockPos pos, int flags, LevelChunk worldChunk, boolean stateChange) {
-        if ((flags & Block.UPDATE_NEIGHBORS) == 0 && stateChange) {
-            //No block updates were sent. We need to update nearby hoppers to avoid outdated inventory caches being used
-
-            //Small performance improvement when getting block entities within the same chunk.
-            Map<BlockPos, BlockEntity> blockEntities = WorldHelper.areNeighborsWithinSameChunk(pos) ? worldChunk.getBlockEntities() : null;
-            if (blockEntities == null || !blockEntities.isEmpty()) {
-                for (Direction direction : DirectionConstants.ALL) {
-                    BlockPos offsetPos = pos.relative(direction);
-                    //Directly get the block entity instead of getting the block state first. Maybe that is faster, maybe not.
-                    BlockEntity hopper = blockEntities != null ? blockEntities.get(offsetPos) : level.lithium$getLoadedExistingBlockEntity(offsetPos);
-                    if (hopper instanceof HopperBlockEntity hopperBlockEntity) {
-                        hopperBlockEntity.lithium$invalidateCacheOnNeighborUpdate(direction.getOpposite());
-                    }
-                }
+    public static void updateHopperOnUpdateSuppression(Level level, BlockPos pos, LevelChunk worldChunk, boolean inventoryChange) {
+        //Small performance improvement when getting block entities within the same chunk.
+        Map<BlockPos, BlockEntity> blockEntities = WorldHelper.areNeighborsWithinSameChunk(pos) ? worldChunk.getBlockEntities() : null;
+        if (blockEntities != null && blockEntities.isEmpty()) {
+            return;
+        }
+        for (Direction direction : DirectionConstants.ALL) {
+            // Paper only filters occluding blocks on the output side, never above a hopper.
+            if (!inventoryChange && direction == Direction.DOWN) {
+                continue;
+            }
+            BlockPos offsetPos = pos.relative(direction);
+            BlockEntity hopper = blockEntities != null ? blockEntities.get(offsetPos) : level.lithium$getLoadedExistingBlockEntity(offsetPos);
+            if (hopper instanceof HopperBlockEntity hopperBlockEntity) {
+                hopperBlockEntity.lithium$invalidateCacheOnNeighborUpdate(direction.getOpposite());
             }
         }
     }
