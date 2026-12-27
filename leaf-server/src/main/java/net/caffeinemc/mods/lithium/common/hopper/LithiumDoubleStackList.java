@@ -42,6 +42,14 @@ public class LithiumDoubleStackList extends LithiumStackList {
         this.first = first;
         this.second = second;
         this.doubleInventory = doubleInventory;
+        this.invalidateComparatorCache();
+    }
+
+    void invalidateComparatorCache() {
+        // Each half's pattern depends on both halves. A rolled-back count can also be reused by the next slot.
+        this.cachedSignalStrength = -1;
+        this.first.cachedComparatorUpdatePattern = null;
+        this.second.cachedComparatorUpdatePattern = null;
     }
 
     public static LithiumDoubleStackList getOrCreate(LithiumInventory firstInv, LithiumInventory secondInv, LithiumStackList first, LithiumStackList second) {
@@ -108,6 +116,7 @@ public class LithiumDoubleStackList extends LithiumStackList {
         }
         int cachedSignalStrength = this.cachedSignalStrength;
         if (cachedSignalStrength == -1 || this.getModCount() != this.signalStrengthChangeCount) {
+            this.maxCountPerStack = inventory.getMaxStackSize();
             cachedSignalStrength = this.calculateSignalStrength(Integer.MAX_VALUE);
             this.signalStrengthChangeCount = this.getModCount();
             this.cachedSignalStrength = cachedSignalStrength;
@@ -128,18 +137,12 @@ public class LithiumDoubleStackList extends LithiumStackList {
         this.second.clearSignalStrengthOverride();
     }
 
-    /**
-     * @param masterStackList the stacklist of the inventory that comparators read from (double inventory for double chests)
-     * @param inventory       the blockentity / inventory that this stacklist is inside
-     */
-    public void runComparatorUpdatePatternOnFailedExtract(LithiumStackList masterStackList, Container inventory) {
-        if (inventory instanceof CompoundContainer compoundContainer) {
-            this.first.runComparatorUpdatePatternOnFailedExtract(
-                this, compoundContainer.container1
-            );
-            this.second.runComparatorUpdatePatternOnFailedExtract(
-                this, compoundContainer.container2
-            );
+    @Override
+    public void runComparatorUpdatePatternOnFailedExtract(Container thisInventory, @Nullable LithiumDoubleStackList parentStackList,
+                                                         @Nullable CompoundContainer parentInventory, int slotOffset) {
+        if (thisInventory instanceof CompoundContainer compoundContainer) {
+            this.first.runComparatorUpdatePatternOnFailedExtract(compoundContainer.container1, this, compoundContainer, slotOffset);
+            this.second.runComparatorUpdatePatternOnFailedExtract(compoundContainer.container2, this, compoundContainer, slotOffset + this.first.size());
         }
     }
 
@@ -208,5 +211,14 @@ public class LithiumDoubleStackList extends LithiumStackList {
     @Override
     public void lithium$notifyCount(ItemStack stack, int index, int newCount) {
         throw new UnsupportedOperationException("Call lithium$notifyCount() on the inventory halves only!");
+    }
+
+    @Override
+    public void rollbackModCount(int amount, int slot) {
+        if (slot >= this.first.size()) {
+            this.second.rollbackModCount(amount, slot - this.first.size());
+        } else {
+            this.first.rollbackModCount(amount, slot);
+        }
     }
 }
