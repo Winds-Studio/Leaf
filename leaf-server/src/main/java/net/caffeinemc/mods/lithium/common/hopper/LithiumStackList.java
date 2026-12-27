@@ -39,6 +39,7 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
     private long modCount;
     private int occupiedSlots;
     private int fullSlots;
+    private boolean fullSlotsDirty;
 
     LithiumDoubleStackList parent; //only used for double chests
 
@@ -88,6 +89,7 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
         //fix occupied/full slot counters
         this.occupiedSlots = 0;
         this.fullSlots = 0;
+        this.fullSlotsDirty = false;
         int size = this.size();
         for (int i = 0; i < size; i++) {
             ItemStack stack = this.get(i);
@@ -261,6 +263,17 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
     }
 
     public int getFullSlots() {
+        if (this.fullSlotsDirty) {
+            int full = 0;
+            for (int i = 0, size = this.size(); i < size; i++) {
+                ItemStack stack = this.get(i);
+                if (!stack.isEmpty() && stack.getCount() >= stack.getMaxStackSize()) {
+                    full++;
+                }
+            }
+            this.fullSlots = full;
+            this.fullSlotsDirty = false;
+        }
         return this.fullSlots;
     }
 
@@ -288,7 +301,9 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
 
     @Override
     public void lithium$notify(@Nullable ItemStack publisher, int subscriberData) {
-        //Item component changes: LithiumStackList does not care about this
+        // Component notifications arrive before the new stack limit is visible.
+        this.fullSlotsDirty = true;
+        this.changed();
     }
 
     @Override
