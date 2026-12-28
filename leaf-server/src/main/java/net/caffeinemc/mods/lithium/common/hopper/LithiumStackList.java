@@ -19,6 +19,7 @@ package net.caffeinemc.mods.lithium.common.hopper;
 
 import net.minecraft.core.NonNullList;
 import net.minecraft.util.Mth;
+import net.minecraft.world.CompoundContainer;
 import net.minecraft.world.Container;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -29,16 +30,17 @@ import net.caffeinemc.mods.lithium.common.block.entity.inventory_change_tracking
 import net.caffeinemc.mods.lithium.common.util.change_tracking.ChangeSubscriber;
 
 public class LithiumStackList extends NonNullList<ItemStack> implements LithiumDefaultedList, ChangeSubscriber.CountChangeSubscriber<ItemStack> {
-    final int maxCountPerStack;
+    int maxCountPerStack;
 
     protected int cachedSignalStrength;
-    private ComparatorUpdatePattern cachedComparatorUpdatePattern;
+    ComparatorUpdatePattern cachedComparatorUpdatePattern;
 
     private boolean signalStrengthOverride;
 
     private long modCount;
     private int occupiedSlots;
     private int fullSlots;
+    private boolean fullSlotsDirty;
 
     LithiumDoubleStackList parent; //only used for double chests
 
@@ -81,6 +83,13 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
         return this.modCount;
     }
 
+    public void setMaxCountPerStack(int maxCountPerStack) {
+        if (this.maxCountPerStack != maxCountPerStack) {
+            this.maxCountPerStack = maxCountPerStack;
+            this.changed();
+        }
+    }
+
     public void changedALot() {
         this.changed();
 
@@ -88,6 +97,7 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
         //fix occupied/full slot counters
         this.occupiedSlots = 0;
         this.fullSlots = 0;
+        this.fullSlotsDirty = false;
         int size = this.size();
         for (int i = 0; i < size; i++) {
             ItemStack stack = this.get(i);
@@ -114,7 +124,11 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
      */
     public void changed() {
         this.cachedSignalStrength = -1;
-        this.cachedComparatorUpdatePattern = null;
+        if (this.parent == null) {
+            this.cachedComparatorUpdatePattern = null;
+        } else {
+            this.parent.invalidateComparatorCache();
+        }
         this.modCount++;
 
         InventoryChangeTracker inventoryModificationCallback = this.nextInventoryModificationCallback;
@@ -239,16 +253,15 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
     }
 
 
-    /**
-     * @param masterStackList the stacklist of the inventory that comparators read from (double inventory for double chests)
-     * @param inventory       the blockentity / inventory that this stacklist is inside
-     */
-    public void runComparatorUpdatePatternOnFailedExtract(LithiumStackList masterStackList, Container inventory) {
-        if (inventory instanceof BlockEntity) {
+    public void runComparatorUpdatePatternOnFailedExtract(Container thisInventory, @Nullable LithiumDoubleStackList parentStackList,
+                                                         @Nullable CompoundContainer parentInventory, int slotOffset) {
+        if (thisInventory instanceof BlockEntity blockEntity) {
             if (this.cachedComparatorUpdatePattern == null) {
-                this.cachedComparatorUpdatePattern = HopperHelper.determineComparatorUpdatePattern(inventory, masterStackList);
+                this.cachedComparatorUpdatePattern = HopperHelper.determineComparatorUpdatePattern(
+                    thisInventory, this, parentInventory, parentStackList, slotOffset
+                );
             }
-            this.cachedComparatorUpdatePattern.apply((BlockEntity) inventory, masterStackList);
+            this.cachedComparatorUpdatePattern.apply(blockEntity, parentStackList != null ? parentStackList : this);
         }
     }
 
@@ -261,6 +274,17 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
     }
 
     public int getFullSlots() {
+        if (this.fullSlotsDirty) {
+            int full = 0;
+            for (int i = 0, size = this.size(); i < size; i++) {
+                ItemStack stack = this.get(i);
+                if (!stack.isEmpty() && stack.getCount() >= stack.getMaxStackSize()) {
+                    full++;
+                }
+            }
+            this.fullSlots = full;
+            this.fullSlotsDirty = false;
+        }
         return this.fullSlots;
     }
 
@@ -288,7 +312,9 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
 
     @Override
     public void lithium$notify(@Nullable ItemStack publisher, int subscriberData) {
-        //Item component changes: LithiumStackList does not care about this
+        // Component notifications arrive before the new stack limit is visible.
+        this.fullSlotsDirty = true;
+        this.changed();
     }
 
     @Override
@@ -308,5 +334,13 @@ public class LithiumStackList extends NonNullList<ItemStack> implements LithiumD
         this.fullSlots += (newCount >= maxCount ? 1 : 0) - (count >= maxCount ? 1 : 0);
 
         this.changed();
+    }
+
+    /**
+     * A failed pull that restores the original stack must leave the modification count unchanged for other hoppers
+     * reading the same inventory. The slot identifies the affected half of a double chest.
+     */
+    public void rollbackModCount(int amount, int slot) {
+        this.modCount -= amount;
     }
 }

@@ -133,8 +133,9 @@ public abstract class SectionedEntityMovementTracker<E extends EntityAccess> {
         this.timesRegistered++;
     }
 
-    public void unRegister(ServerLevel world) {
+    public void unRegister(ServerLevel world, SectionedEntityMovementListener listener) {
         assert world == this.trackedWorldSections.world();
+        this.stopListeningToEntityMovement(listener);
         if (--this.timesRegistered > 0) {
             return;
         }
@@ -188,6 +189,12 @@ public abstract class SectionedEntityMovementTracker<E extends EntityAccess> {
     private void setChanged(long atTime) {
         if (atTime > this.maxChangeTime) {
             this.maxChangeTime = atTime;
+        }
+    }
+
+    public void stopListeningToEntityMovement(SectionedEntityMovementListener listener) {
+        if (this.sectionedEntityMovementListeners != null) {
+            this.sectionedEntityMovementListeners.remove(listener);
         }
     }
 

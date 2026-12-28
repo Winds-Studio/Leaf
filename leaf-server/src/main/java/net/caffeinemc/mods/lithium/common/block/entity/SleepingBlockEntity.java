@@ -18,8 +18,6 @@
 package net.caffeinemc.mods.lithium.common.block.entity;
 
 import net.minecraft.core.BlockPos;
-import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import net.minecraft.world.level.chunk.LevelChunk;
 
@@ -61,22 +59,6 @@ public interface SleepingBlockEntity {
         this.lithium$setSleepingTicker(tickWrapper.ticker);
         tickWrapper.rebind(SleepingBlockEntity.SLEEPING_BLOCK_ENTITY_TICKER);
         return true;
-    }
-
-    /**
-     * To achieve correct timings after waking up the block entity with another block entity, force skipping the block entity ticking for the current tick.
-     * This is currently used to make sure hoppers that receive an item and thus go into cooldown handle the cooldown
-     * correctly with all possible ticking orders of hoppers.
-     */
-    default void sleepOnlyCurrentTick() {
-        TickingBlockEntity sleepingTicker = this.lithium$getSleepingTicker();
-        LevelChunk.RebindableTickingBlockEntityWrapper tickWrapper = this.lithium$getTickWrapper();
-        if (sleepingTicker == null) {
-            sleepingTicker = tickWrapper.ticker;
-        }
-        Level world = ((BlockEntity) this).getLevel();
-        tickWrapper.rebind(new SleepUntilTimeBlockEntityTickInvoker((BlockEntity) this, world.getGameTime() + 1, sleepingTicker));
-        this.lithium$setSleepingTicker(null); //Important: Prevents anything else from waking up this block entity
     }
 
     default void wakeUpNow() {

@@ -29,6 +29,7 @@ public interface InventoryChangeTracker extends InventoryChangeEmitter {
     }
 
     default void stopListenForMajorInventoryChanges(InventoryChangeListener inventoryChangeListener) {
+        this.lithium$stopForwardingContentChanges(inventoryChangeListener);
         this.lithium$stopForwardingMajorInventoryChanges(inventoryChangeListener);
     }
 }

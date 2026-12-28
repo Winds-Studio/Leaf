@@ -145,6 +145,15 @@ public class LithiumDoubleInventory extends CompoundContainer implements Lithium
     }
 
     @Override
+    public void lithium$stopForwardingContentChanges(InventoryChangeListener inventoryChangeListener) {
+        if (this.inventoryChangeListeners != null && this.inventoryChangeListeners.remove(inventoryChangeListener)
+            && this.inventoryChangeListeners.isEmpty()) {
+            ((InventoryChangeTracker) this.first).lithium$stopForwardingContentChanges(this);
+            ((InventoryChangeTracker) this.second).lithium$stopForwardingContentChanges(this);
+        }
+    }
+
+    @Override
     public void lithium$stopForwardingMajorInventoryChanges(InventoryChangeListener inventoryChangeListener) {
         if (this.inventoryHandlingTypeListeners != null) {
             this.inventoryHandlingTypeListeners.remove(inventoryChangeListener);

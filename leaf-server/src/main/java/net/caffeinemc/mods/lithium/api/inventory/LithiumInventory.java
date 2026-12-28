@@ -41,6 +41,10 @@ import net.minecraft.world.item.ItemStack;
  * same type would work fine (changing the acceptance condition only happens when changing the inventory contents here).
  * However, an inventory which accepts an item only if a certain block is near its position will need to signal this
  * change to hoppers by calling {@link LithiumDefaultedList#changedInteractionConditions()}.
+ * <p>
+ * All hoppers extracting from this inventory share its cached comparator update pattern. Implementations must keep
+ * the default {@link Container#canTakeItem(Container, int, ItemStack)} and express slot restrictions through
+ * {@link net.minecraft.world.WorldlyContainer#canTakeItemThroughFace(int, ItemStack, net.minecraft.core.Direction)}.
  *
  * @author 2No2Name
  */
