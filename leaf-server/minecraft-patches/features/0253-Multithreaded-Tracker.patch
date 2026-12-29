@@ -152,19 +152,58 @@ index f943a67365d04b72002e88386d7a8d2291b4d48e..320690a1eb291e258ba6225e3a2a0f32
          return ObjectSets.unmodifiable(chunks);
      }
 diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
-index d425e11cc428d1c626c08880825db476d7ec66f2..bcff336c012f77425f68f60acfcfdcf6b741008e 100644
+index f9d0641338770b652a140e2d15e71cba54c21e4b..88bad1f90c09b8c5d46c25f97c65a8d17df32bec 100644
 --- a/net/minecraft/server/MinecraftServer.java
 +++ b/net/minecraft/server/MinecraftServer.java
-@@ -1996,6 +1996,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
-         // Leaf end - SparklyPaper - parallel world ticking
-         this.isIteratingOverLevels = false; // Paper - Throw exception on world create while being ticked
+@@ -1897,6 +1897,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             }
+         }
  
-+        if (org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled) { for (ServerLevel world : getAllLevels()) { world.leaf$asyncTracker.onTickEnd(); } } // Leaf - Multithreaded tracker
++        // Leaf start - Multithreaded tracker
++        if (org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled) {
++            for (final ServerLevel level : levelsToTick) {
++                level.leaf$asyncTracker.discardPending();
++            }
++        }
++        // Leaf end - Multithreaded tracker
 +
-         profiler.popPush("connection");
-         this.tickConnection();
-         profiler.popPush("players");
-@@ -2087,6 +2089,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         // Leaf start - thread unsafe chunk map
+         // A failed Future has no result; only the submitted prefix of the original snapshot changed owners.
+         int submitted = this.pwt$pendingTicks.size();
+@@ -1965,6 +1973,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         // Leaf start - SparklyPaper - parallel world ticking
+         final boolean parallelWorldTicking = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled;
+         Iterable<ServerLevel> levelsToTick = null;
++        boolean trackersComplete = true; // Leaf - Multithreaded tracker
+         try {
+         // Leaf start - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
+         levelsToTick = parallelWorldTicking && this.levels.size() > org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.threads ? this.pwt$levelsHeaviestFirst() : this.getAllLevels();
+@@ -2014,6 +2023,24 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 pwt$bindChunkCaches(this.pwt$pendingTicks.get(i).get()); // Leaf - thread unsafe chunk map
+             }
+             this.isIteratingOverLevels = false; // Paper - Throw exception on world create while being ticked
++
++            // Leaf start - Multithreaded tracker
++            if (org.dreeam.leaf.config.modules.async.MultithreadedTracker.enabled) {
++                for (final ServerLevel world : this.getAllLevels()) {
++                    if (!parallelWorldTicking) {
++                        world.leaf$asyncTracker.onTickEnd();
++                    } else if (trackersComplete) {
++                        trackersComplete = world.leaf$asyncTracker.finishPending();
++                    } else {
++                        world.leaf$asyncTracker.discardPending();
++                    }
++                }
++                // The tick loop owns this interrupt; carrying it into the next acquire would crash the server.
++                if (!trackersComplete && Thread.interrupted()) {
++                    LOGGER.warn("Interrupted while waiting for entity tracking; skipped remaining tracker results for this tick");
++                }
++            }
++            // Leaf end - Multithreaded tracker
+         } catch (final Throwable failure) {
+             if (parallelWorldTicking) {
+                 if (levelsToTick != null) {
+@@ -2126,6 +2153,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          Map<ResourceKey<Level>, ServerLevel> newLevels = Maps.newLinkedHashMap(oldLevels);
          newLevels.remove(level.dimension());
          if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) level.tickExecutor.shutdown(); // Leaf - SparklyPaper - parallel world ticking (We remove it in here instead of ServerLevel.close() because ServerLevel.close() is never called!)

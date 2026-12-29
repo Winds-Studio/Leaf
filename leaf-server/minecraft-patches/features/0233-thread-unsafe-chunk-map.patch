@@ -81,12 +81,12 @@ index f6491da4948060d587e208888a2ce1d8116a5c96..bcc9d940586c80602c61dfa421073df5
  
      // note: never call while inside the chunk system, this will absolutely break everything
 diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
-index 1b202cbd8e481f675cd556b2019dce6135d9ed7e..d425e11cc428d1c626c08880825db476d7ec66f2 100644
+index 2d5fd504c25e69543d4202a774655ef643c11260..f9d0641338770b652a140e2d15e71cba54c21e4b 100644
 --- a/net/minecraft/server/MinecraftServer.java
 +++ b/net/minecraft/server/MinecraftServer.java
 @@ -499,6 +499,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      }
-     // Leaf end - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
+     // Leaf end - SparklyPaper - parallel world ticking
  
 +    // Leaf start - thread unsafe chunk map
 +    // Executor submission and Future.get() publish the two non-thread-safe caches together.
@@ -99,7 +99,27 @@ index 1b202cbd8e481f675cd556b2019dce6135d9ed7e..d425e11cc428d1c626c08880825db476
      // Leaf start - SparklyPaper - parallel world ticking
      private boolean pwt$tickLevelMidTickTasks(final ServerLevel world) {
          long currTime = System.nanoTime();
-@@ -1950,6 +1958,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1888,6 +1896,19 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 // The original failure takes precedence.
+             }
+         }
++
++        // Leaf start - thread unsafe chunk map
++        // A failed Future has no result; only the submitted prefix of the original snapshot changed owners.
++        int submitted = this.pwt$pendingTicks.size();
++        for (final ServerLevel level : levelsToTick) {
++            if (submitted-- == 0) break;
++            try {
++                pwt$bindChunkCaches(level);
++            } catch (final Throwable cleanup) {
++                if (cleanup != failure) failure.addSuppressed(cleanup);
++            }
++        }
++        // Leaf end - thread unsafe chunk map
+     }
+     // Leaf end - SparklyPaper - parallel world ticking
+ 
+@@ -1965,6 +1986,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
                  try {
                      this.pwt$pendingTicks.add(level.tickExecutor.submit(() -> {
                          try {
@@ -107,15 +127,15 @@ index 1b202cbd8e481f675cd556b2019dce6135d9ed7e..d425e11cc428d1c626c08880825db476
                              final var thread = (ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread) Thread.currentThread();
                              thread.currentTickingServerLevel = level;
                              thread.skipHopperEvents = skipHopperEvents;
-@@ -1974,7 +1983,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1989,7 +2011,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
              profiler.pop();
          }
              for (int i = 0; i < this.pwt$pendingTicks.size(); ++i) {
 -                this.pwt$pendingTicks.get(i).get();
 +                pwt$bindChunkCaches(this.pwt$pendingTicks.get(i).get()); // Leaf - thread unsafe chunk map
              }
-         } catch (java.lang.InterruptedException | java.util.concurrent.ExecutionException e) {
-             throw new RuntimeException(e); // Propagate exception
+             this.isIteratingOverLevels = false; // Paper - Throw exception on world create while being ticked
+         } catch (final Throwable failure) {
 diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
 index 4a7931b500e8b7691a0bebf98e2b9e84c5185a94..1a2b83d61346fce3bc37a7a4bfd0cca4fd06c8ae 100644
 --- a/net/minecraft/server/level/ServerChunkCache.java

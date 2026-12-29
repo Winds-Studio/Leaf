@@ -181,7 +181,7 @@ index ca046e44445c68f430ac1936b1f6312386cd5569..a518b7f52b93fecf034d7695a766b75a
                  // Paper end
                  // CraftBukkit start
 diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
-index 3107836391702720725ee7d872c9f2534de89935..60a700d25fd03c168408a687e9dffdd5dc780ff0 100644
+index 3107836391702720725ee7d872c9f2534de89935..615b0927d9b6ad5b8d407e9a4648c263453fb539 100644
 --- a/net/minecraft/server/MinecraftServer.java
 +++ b/net/minecraft/server/MinecraftServer.java
 @@ -336,6 +336,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
@@ -196,10 +196,10 @@ index 3107836391702720725ee7d872c9f2534de89935..60a700d25fd03c168408a687e9dffdd5
      private long lastMidTickExecute;
      private long lastMidTickExecuteFailure;
  
-+    // Leaf start - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
++    // Leaf start - SparklyPaper - parallel world ticking
 +    private static final java.util.Comparator<ServerLevel> PWT$HEAVIEST_FIRST = (a, b) -> Long.compare(b.pwt$lastTickNanos, a.pwt$lastTickNanos);
 +    private final java.util.ArrayList<ServerLevel> pwt$submitOrder = new java.util.ArrayList<>();
-+    private final java.util.ArrayList<java.util.concurrent.Future<ServerLevel>> pwt$pendingTicks = new java.util.ArrayList<>();
++    private final java.util.ArrayList<java.util.concurrent.Future<ServerLevel>> pwt$pendingTicks = new java.util.ArrayList<>(0);
 +
 +    private Iterable<ServerLevel> pwt$levelsHeaviestFirst() {
 +        final java.util.ArrayList<ServerLevel> sorted = this.pwt$submitOrder;
@@ -209,7 +209,7 @@ index 3107836391702720725ee7d872c9f2534de89935..60a700d25fd03c168408a687e9dffdd5
 +        sorted.sort(PWT$HEAVIEST_FIRST);
 +        return sorted;
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
++    // Leaf end - SparklyPaper - parallel world ticking
 +
 +    // Leaf start - SparklyPaper - parallel world ticking
 +    private boolean pwt$tickLevelMidTickTasks(final ServerLevel world) {
@@ -250,7 +250,7 @@ index 3107836391702720725ee7d872c9f2534de89935..60a700d25fd03c168408a687e9dffdd5
          }
  
          return executed;
-@@ -1828,6 +1855,23 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1828,6 +1855,35 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
      public final io.papermc.paper.threadedregions.EntityScheduler.EntitySchedulerTickList entitySchedulerTickList = new io.papermc.paper.threadedregions.EntityScheduler.EntitySchedulerTickList(); // Paper - optimise Folia entity scheduler
  
@@ -266,24 +266,37 @@ index 3107836391702720725ee7d872c9f2534de89935..60a700d25fd03c168408a687e9dffdd5
 +            level.fillReportDetails(report);
 +            throw new ReportedException(report);
 +        } finally {
-+            level.explosionDensityCache.clear(); // Paper - Optimize explosions // Leaf - Clear on the ticking thread of the level
++            level.explosionDensityCache.clear(); // Paper - Optimize explosions // Leaf - SparklyPaper - parallel world ticking - Clear on the ticking thread of the level
 +        }
 +    }
 +    // Leaf end - SparklyPaper - parallel world ticking - move level ticking logic out for branch convergence
 +
++    // Leaf start - SparklyPaper - parallel world ticking
++    private void pwt$drainFailedTick(final Iterable<ServerLevel> levelsToTick, final Throwable failure) {
++        for (final java.util.concurrent.Future<ServerLevel> tick : this.pwt$pendingTicks) {
++            try {
++                com.google.common.util.concurrent.Uninterruptibles.getUninterruptibly(tick);
++            } catch (final java.util.concurrent.ExecutionException ignored) {
++                // The original failure takes precedence.
++            }
++        }
++    }
++    // Leaf end - SparklyPaper - parallel world ticking
++
      protected void tickChildren(final BooleanSupplier haveTime) {
          ProfilerFiller profiler = Profiler.get();
          this.getPlayerList().getPlayers().forEach(playerx -> playerx.connection.suspendFlushing());
-@@ -1878,27 +1922,62 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1878,28 +1934,77 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          this.updateEffectiveRespawnData();
  
          this.isIteratingOverLevels = true; // Paper - Throw exception on world create while being ticked
 -        for (ServerLevel level : this.getAllLevels()) {
 +        // Leaf start - SparklyPaper - parallel world ticking
-+        final boolean parallelWorldTicking = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled; // Leaf - Avoid allocating world tick queue without PWT
++        final boolean parallelWorldTicking = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled;
++        Iterable<ServerLevel> levelsToTick = null;
 +        try {
 +        // Leaf start - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
-+        final Iterable<ServerLevel> levelsToTick = parallelWorldTicking && this.levels.size() > org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.threads ? this.pwt$levelsHeaviestFirst() : this.getAllLevels();
++        levelsToTick = parallelWorldTicking && this.levels.size() > org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.threads ? this.pwt$levelsHeaviestFirst() : this.getAllLevels();
 +        // Leaf end - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
 +        for (ServerLevel level : levelsToTick) { // Leaf - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
              level.hasPhysicsEvent = org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length > 0; // Paper - BlockPhysicsEvent
@@ -302,7 +315,9 @@ index 3107836391702720725ee7d872c9f2534de89935..60a700d25fd03c168408a687e9dffdd5
 -                CrashReport report = CrashReport.forThrowable(t, "Exception ticking world");
 -                level.fillReportDetails(report);
 -                throw new ReportedException(report);
-+            if (parallelWorldTicking) { // Leaf - Avoid allocating world tick queue without PWT
++            if (parallelWorldTicking) {
++                // Reserve the slot before submit so growing the list cannot lose an accepted task.
++                this.pwt$pendingTicks.ensureCapacity(this.pwt$pendingTicks.size() + 1);
 +                serverLevelTickingSemaphore.acquire();
 +                try {
 +                    this.pwt$pendingTicks.add(level.tickExecutor.submit(() -> {
@@ -331,11 +346,24 @@ index 3107836391702720725ee7d872c9f2534de89935..60a700d25fd03c168408a687e9dffdd5
              profiler.pop();
 -            level.explosionDensityCache.clear(); // Paper - Optimize explosions
          }
+-        this.isIteratingOverLevels = false; // Paper - Throw exception on world create while being ticked
 +            for (int i = 0; i < this.pwt$pendingTicks.size(); ++i) {
 +                this.pwt$pendingTicks.get(i).get();
 +            }
-+        } catch (java.lang.InterruptedException | java.util.concurrent.ExecutionException e) {
-+            throw new RuntimeException(e); // Propagate exception
++            this.isIteratingOverLevels = false; // Paper - Throw exception on world create while being ticked
++        } catch (final Throwable failure) {
++            if (parallelWorldTicking) {
++                if (levelsToTick != null) {
++                    this.pwt$drainFailedTick(levelsToTick, failure);
++                }
++                this.isIteratingOverLevels = false;
++                // Keep any interrupt restored by the drain off the crash-report and shutdown I/O path.
++                if (Thread.interrupted()) {
++                    failure.addSuppressed(new InterruptedException("Interrupted during parallel world tick failure cleanup"));
++                }
++            }
++            com.google.common.base.Throwables.throwIfUnchecked(failure);
++            throw new RuntimeException(failure);
 +        } finally {
 +            if (parallelWorldTicking) {
 +                this.pwt$pendingTicks.clear();
@@ -343,10 +371,10 @@ index 3107836391702720725ee7d872c9f2534de89935..60a700d25fd03c168408a687e9dffdd5
 +            }
 +        }
 +        // Leaf end - SparklyPaper - parallel world ticking
-         this.isIteratingOverLevels = false; // Paper - Throw exception on world create while being ticked
  
          profiler.popPush("connection");
-@@ -1989,6 +2068,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         this.tickConnection();
+@@ -1989,6 +2094,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          Map<ResourceKey<Level>, ServerLevel> oldLevels = this.levels;
          Map<ResourceKey<Level>, ServerLevel> newLevels = Maps.newLinkedHashMap(oldLevels);
          newLevels.remove(level.dimension());
