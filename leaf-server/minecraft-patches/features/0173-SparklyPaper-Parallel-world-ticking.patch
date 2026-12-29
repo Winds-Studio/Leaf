@@ -181,7 +181,7 @@ index ca046e44445c68f430ac1936b1f6312386cd5569..a518b7f52b93fecf034d7695a766b75a
                  // Paper end
                  // CraftBukkit start
 diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
-index 3107836391702720725ee7d872c9f2534de89935..60a700d25fd03c168408a687e9dffdd5dc780ff0 100644
+index 3107836391702720725ee7d872c9f2534de89935..ee1819331b1b4e94dee1685ea69c2560499e7212 100644
 --- a/net/minecraft/server/MinecraftServer.java
 +++ b/net/minecraft/server/MinecraftServer.java
 @@ -336,6 +336,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
@@ -274,7 +274,7 @@ index 3107836391702720725ee7d872c9f2534de89935..60a700d25fd03c168408a687e9dffdd5
      protected void tickChildren(final BooleanSupplier haveTime) {
          ProfilerFiller profiler = Profiler.get();
          this.getPlayerList().getPlayers().forEach(playerx -> playerx.connection.suspendFlushing());
-@@ -1878,27 +1922,62 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1878,27 +1922,70 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          this.updateEffectiveRespawnData();
  
          this.isIteratingOverLevels = true; // Paper - Throw exception on world create while being ticked
@@ -282,6 +282,14 @@ index 3107836391702720725ee7d872c9f2534de89935..60a700d25fd03c168408a687e9dffdd5
 +        // Leaf start - SparklyPaper - parallel world ticking
 +        final boolean parallelWorldTicking = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled; // Leaf - Avoid allocating world tick queue without PWT
 +        try {
++            // Scheduled functions can access any dimension, so finish them before submitting world ticks.
++            if (parallelWorldTicking && this.tickRateManager.runsNormally()) {
++                for (final ServerLevel level : this.getAllLevels()) {
++                    if (this.getLevel(level.dimension()) == level) {
++                        level.pwt$tickTime();
++                    }
++                }
++            }
 +        // Leaf start - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
 +        final Iterable<ServerLevel> levelsToTick = parallelWorldTicking && this.levels.size() > org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.threads ? this.pwt$levelsHeaviestFirst() : this.getAllLevels();
 +        // Leaf end - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
@@ -346,7 +354,7 @@ index 3107836391702720725ee7d872c9f2534de89935..60a700d25fd03c168408a687e9dffdd5
          this.isIteratingOverLevels = false; // Paper - Throw exception on world create while being ticked
  
          profiler.popPush("connection");
-@@ -1989,6 +2068,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1989,6 +2076,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          Map<ResourceKey<Level>, ServerLevel> oldLevels = this.levels;
          Map<ResourceKey<Level>, ServerLevel> newLevels = Maps.newLinkedHashMap(oldLevels);
          newLevels.remove(level.dimension());
@@ -423,6 +431,31 @@ index 288f2654f53585e948e4f9a0f0e06c14a0df228a..af68bae445d7673c69b65bbe8446e9dd
              if (!progress.isEmpty() || !added.isEmpty() || !removed.isEmpty()) {
                  List<ClientboundUpdateAdvancementsPacket.PositionedAdvancement> convertedAdded = added.stream()
                      .map(ClientboundUpdateAdvancementsPacket.PositionedAdvancement::fromNode)
+diff --git a/net/minecraft/server/commands/SummonCommand.java b/net/minecraft/server/commands/SummonCommand.java
+index c318f1f0a57d315786a02265d45605a69c675151..ae101adbecb8659e34d0e25693f8791df7affe38 100644
+--- a/net/minecraft/server/commands/SummonCommand.java
++++ b/net/minecraft/server/commands/SummonCommand.java
+@@ -33,6 +33,7 @@ public class SummonCommand {
+     );
+     private static final SimpleCommandExceptionType ERROR_DUPLICATE_UUID = new SimpleCommandExceptionType(Component.translatable("commands.summon.failed.uuid"));
+     private static final SimpleCommandExceptionType INVALID_POSITION = new SimpleCommandExceptionType(Component.translatable("commands.summon.invalidPosition"));
++    private static final SimpleCommandExceptionType ERROR_WRONG_THREAD = new SimpleCommandExceptionType(Component.translatable("commands.summon.failed").append(" (PWT)")); // Leaf - SparklyPaper - parallel world ticking
+ 
+     public static void register(final CommandDispatcher<CommandSourceStack> dispatcher, final CommandBuildContext context) {
+         dispatcher.register(
+@@ -82,6 +83,12 @@ public class SummonCommand {
+             throw INVALID_POSITION.create();
+         }
+ 
++        // Leaf start - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(source.getLevel())) {
++            throw ERROR_WRONG_THREAD.create();
++        }
++        // Leaf end - SparklyPaper - parallel world ticking
++
+         if (source.getLevel().getDifficulty() == Difficulty.PEACEFUL && !type.value().isAllowedInPeaceful()) {
+             throw ERROR_FAILED_PEACEFUL.create();
+         }
 diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
 index a67a31e67227c596db6df4f174ab23f45f0c327f..876746e3ed3a4829338ce9676bf79f2544271388 100644
 --- a/net/minecraft/server/dedicated/DedicatedServer.java
@@ -453,7 +486,7 @@ index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..598e382d5f6c4a243c4e7eff2e06838c
                  continue;
              }
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..7d35a7f9885d063ee45f730bd07d80cd401c5942 100644
+index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fd2a1c5d6ff9e0f7319db10d7dbc024b56dcc338 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -197,7 +197,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
@@ -510,6 +543,15 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..7d35a7f9885d063ee45f730bd07d80cd
          int percentage = this.getGameRules().get(GameRules.PLAYERS_SLEEPING_PERCENTAGE);
          if (this.purpurConfig.playersSkipNight && this.sleepStatus.areEnoughSleeping(percentage) && this.sleepStatus.areEnoughDeepSleeping(percentage, this.players)) { // Purpur - Config for skipping night
              Optional<Holder<WorldClock>> defaultClock = this.dimensionType().defaultClock();
+@@ -881,7 +898,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         }
+ 
+         this.updateSkyBrightness();
+-        if (runs) {
++        if (runs && !org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) { // Leaf - SparklyPaper - parallel world ticking
+             this.tickTime();
+         }
+ 
 @@ -959,6 +976,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                                          entity.discard(org.bukkit.event.entity.EntityRemoveEvent.Cause.DISCARD);
                                          // Paper end - Prevent block entity and entity crashes
@@ -518,7 +560,20 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..7d35a7f9885d063ee45f730bd07d80cd
                                      this.moonrise$midTickTasks(); // Paper - rewrite chunk system
                                      // Gale end - Airplane - remove lambda from ticking guard - copied from guardEntityTick
                                      profiler.pop();
-@@ -1467,7 +1485,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -999,6 +1017,12 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         // Paper end - rewrite chunk system
+     }
+ 
++    // Leaf start - SparklyPaper - parallel world ticking
++    public void pwt$tickTime() {
++        this.tickTime();
++    }
++    // Leaf end - SparklyPaper - parallel world ticking
++
+     protected void tickTime() {
+         if (this.tickTime) {
+             long time = this.levelData.getGameTime() + 1L;
+@@ -1467,7 +1491,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
              fluidState.tick(this, pos, blockState);
          }
          // Paper start - rewrite chunk system
@@ -530,7 +585,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..7d35a7f9885d063ee45f730bd07d80cd
              ((ca.spottedleaf.moonrise.patches.chunk_system.server.ChunkSystemMinecraftServer)this.server).moonrise$executeMidTickTasks();
          }
          // Paper end - rewrite chunk system
-@@ -1480,7 +1501,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1480,7 +1507,10 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
              state.tick(this, pos, this.random);
          }
          // Paper start - rewrite chunk system
@@ -542,7 +597,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..7d35a7f9885d063ee45f730bd07d80cd
              ((ca.spottedleaf.moonrise.patches.chunk_system.server.ChunkSystemMinecraftServer)this.server).moonrise$executeMidTickTasks();
          }
          // Paper end - rewrite chunk system
-@@ -1728,6 +1752,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1728,6 +1758,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      }
  
      private void addPlayer(final ServerPlayer player) {
@@ -550,7 +605,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..7d35a7f9885d063ee45f730bd07d80cd
          Entity existing = this.getEntity(player.getUUID());
          if (existing != null) {
              LOGGER.warn("Force-added player with duplicate UUID {}", player.getUUID());
-@@ -1740,7 +1765,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1740,7 +1771,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      // CraftBukkit start
      private boolean addEntity(final Entity entity, final org.bukkit.event.entity.CreatureSpawnEvent.@Nullable SpawnReason spawnReason) {
