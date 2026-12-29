@@ -260,8 +260,27 @@ index 69cdd304d255d52c9b7dc9b6a33ffdb630b79abe..1dbd389ee4bf6b077ac11ce074593474
 +    }
 +    // Leaf end - SparklyPaper - parallel world ticking
  }
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index 911dac04c9fb0f3d65d2fc120e54a1769b289467..9be33f2232d37755ca7cf870d627e45c359842c0 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -1352,6 +1352,14 @@ public final class CraftServer implements Server {
+             return false;
+         }
+ 
++        // Leaf start - SparklyPaper - parallel world ticking
++        // A completion in another world may unload this one before its turn.
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
++            && (Thread.currentThread() != this.console.getRunningThread() || !handle.pwt$prepareChunkUnload()
++                || this.console.getLevel(handle.dimension()) != handle || !handle.players().isEmpty())) {
++            return false;
++        }
++        // Leaf end - SparklyPaper - parallel world ticking
+         WorldUnloadEvent event = new WorldUnloadEvent(handle.getWorld());
+         if (!event.callEvent()) {
+             return false;
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
-index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..63a7a32238b21a99ffd9001233719b9bddd9fcb4 100644
+index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..5c80b104b2b9c48790976e812a15dfabcbcafb46 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
 @@ -477,7 +477,13 @@ public class CraftWorld extends CraftRegionAccessor implements World {
@@ -342,6 +361,70 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..63a7a32238b21a99ffd9001233719b9b
          getHandle().gameEvent(sourceEntity != null ? ((CraftEntity) sourceEntity).getHandle(): null, net.minecraft.core.registries.BuiltInRegistries.GAME_EVENT.get(org.bukkit.craftbukkit.util.CraftNamespacedKey.toMinecraft(gameEvent.getKey())).orElseThrow(), org.bukkit.craftbukkit.util.CraftVector.toBlockPos(position));
      }
      // Paper end
+@@ -2099,18 +2117,50 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     }
+     // Spigot end
+     // Paper start
++    // Leaf start - SparklyPaper - parallel world ticking
++    @Override
++    public @NotNull CompletableFuture<Chunk> getChunkAtAsync(int x, int z, boolean gen, boolean urgent) {
++        if (!(Thread.currentThread() instanceof ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread thread) || thread.currentTickingServerLevel != this.world) {
++            return World.super.getChunkAtAsync(x, z, gen, urgent);
++        }
++
++        // Only Paper's synchronous result can be joined before the owner returns to the server thread.
++        final CompletableFuture<Chunk> result = new CompletableFuture<>();
++        final var request = new ServerLevel.PwtChunkCallback<ChunkAccess>() {
++            boolean scheduling = true;
++
++            @Override
++            public boolean pwt$canCompleteInline() {
++                return this.scheduling;
++            }
++
++            @Override
++            public void accept(ChunkAccess chunk) {
++                result.complete(chunk == null ? null : new CraftChunk((net.minecraft.world.level.chunk.LevelChunk)chunk));
++            }
++        };
++        try {
++            this.pwt$scheduleChunk(x, z, gen, urgent, request);
++        } finally {
++            request.scheduling = false;
++        }
++        return result;
++    }
++
+     @Override
+     public void getChunkAtAsync(int x, int z, boolean gen, boolean urgent, @NotNull Consumer<? super Chunk> cb) {
++        this.pwt$scheduleChunk(x, z, gen, urgent, chunk -> cb.accept(chunk == null ? null : new CraftChunk((net.minecraft.world.level.chunk.LevelChunk)chunk)));
++    }
++
++    private void pwt$scheduleChunk(int x, int z, boolean gen, boolean urgent, ServerLevel.PwtChunkCallback<ChunkAccess> cb) {
+         warnUnsafeChunk("getting a faraway chunk async", x, z); // Paper
+         ca.spottedleaf.moonrise.common.PlatformHooks.get().scheduleChunkLoad(
+             this.getHandle(), x, z, gen, ChunkStatus.FULL, true,
+             urgent ? ca.spottedleaf.concurrentutil.util.Priority.HIGHER : ca.spottedleaf.concurrentutil.util.Priority.NORMAL,
+-            (ChunkAccess chunk) -> {
+-                cb.accept(chunk == null ? null : new CraftChunk((net.minecraft.world.level.chunk.LevelChunk)chunk));
+-            }
++            cb
+         );
+-
+     }
++    // Leaf end - SparklyPaper - parallel world ticking
+ 
+     @Override
+     public void getChunksAtAsync(int minX, int minZ, int maxX, int maxZ, boolean urgent, Runnable cb) {
+@@ -2119,7 +2169,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+         this.getHandle().loadChunks(
+             minX, minZ, maxX, maxZ,
+             urgent ? ca.spottedleaf.concurrentutil.util.Priority.HIGHER : ca.spottedleaf.concurrentutil.util.Priority.NORMAL,
+-            (List<ChunkAccess> chunks) -> {
++            (ServerLevel.PwtChunkCallback<List<ChunkAccess>>) chunks -> { // Leaf - SparklyPaper - parallel world ticking
+                 cb.run();
+             }
+         );
 diff --git a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java b/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
 index ef13f200d35b49c1d7b99b0a79e9c424898173f9..0533dde192777f4b55e2d79e51abc1c795b1de65 100644
 --- a/src/main/java/org/bukkit/craftbukkit/block/CraftBlock.java
