@@ -1,5 +1,6 @@
 package org.dreeam.leaf.world;
 
+import ca.spottedleaf.concurrentutil.map.concurrent.longs.ConcurrentChainedLong2ReferenceHashTable;
 import it.unimi.dsi.fastutil.HashCommon;
 import org.jspecify.annotations.Nullable;
 import org.spigotmc.WatchdogThread;
@@ -41,6 +42,11 @@ public final class ChunkCache<V> {
         //noinspection unchecked
         value = (V[]) new Object[n + 1];
         this.thread = thread;
+    }
+
+    /** Only the owner can read the local map, even when the key is absent. */
+    public @Nullable V get(long key, ConcurrentChainedLong2ReferenceHashTable<V> fallback) {
+        return this.isSameThread() ? this.get(key) : fallback.get(key);
     }
 
     /// Retrieves the value associated with the specified key.

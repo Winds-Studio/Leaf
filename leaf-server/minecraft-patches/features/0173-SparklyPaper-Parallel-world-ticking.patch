@@ -506,7 +506,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..7d35a7f9885d063ee45f730bd07d80cd
          // Paper start - extra debug info
          if (entity.valid) {
 diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
-index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..4094303b5ab09763d3a63254722f4383551f7036 100644
+index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..0757553b2603a945f3652e5fffc32238ecaa113d 100644
 --- a/net/minecraft/server/level/ServerPlayer.java
 +++ b/net/minecraft/server/level/ServerPlayer.java
 @@ -483,6 +483,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
@@ -547,15 +547,11 @@ index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..4094303b5ab09763d3a63254722f4383
              this.containerMenu = menu; // Moved up
              if (!this.isImmobile()) {
                  this.connection.send(new ClientboundOpenScreenPacket(menu.containerId, menu.getType(), java.util.Objects.requireNonNullElseGet(title, menu::getTitle))); // Paper - Add titleOverride to InventoryOpenEven
-@@ -2080,6 +2090,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2080,6 +2090,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      }
      @Override
      public void closeContainer(org.bukkit.event.inventory.InventoryCloseEvent.Reason reason) {
-+        // Leaf start - SparklyPaper - parallel world ticking (debugging)
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.logContainerCreationStacktraces) {
-+            MinecraftServer.LOGGER.warn("Closing {} inventory that was created at", this.getBukkitEntity().getName(), this.containerMenu.containerCreationStacktrace);
-+        }
-+        // Leaf end - SparklyPaper - parallel world ticking (debugging)
++        org.dreeam.leaf.async.world.ParallelTickDiagnostics.logContainerClose(this); // Leaf - SparklyPaper - parallel world ticking
          org.bukkit.craftbukkit.event.CraftEventFactory.handleInventoryCloseEvent(this, reason); // CraftBukkit
          // Paper end - Inventory close reason
          this.connection.send(new ClientboundContainerClosePacket(this.containerMenu.containerId));
@@ -670,73 +666,28 @@ index b9748a392c9f76e61a1b673085b4dd74c007c70d..6774051521794990278d5ef5cf6b3dab
          for (ServerPlayer player : this.players) {
              this.createConnection(player, waypoint);
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
-index faa5f5910cad539dd636d131e6b50c1a08c55b3e..84989fbb5631a9a9a477e7f3afc4d4ddfb8d62c2 100644
+index faa5f5910cad539dd636d131e6b50c1a08c55b3e..93fd7f4043f3ee160b54db5f6dd613aff90c565a 100644
 --- a/net/minecraft/world/entity/Entity.java
 +++ b/net/minecraft/world/entity/Entity.java
-@@ -3771,10 +3771,16 @@ public abstract class Entity
+@@ -3771,7 +3771,7 @@ public abstract class Entity
                      ProfilerFiller profiler = Profiler.get();
                      profiler.push("portal");
                      this.setPortalCooldown();
 -                    TeleportTransition teleportTransition = this.portalProcess.getPortalDestination(level, this);
--                    if (teleportTransition != null) {
--                        this.teleportToPortalDestination(level, teleportTransition);
-+                    // Leaf start - SparklyPaper - parallel world ticking
-+                    if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
-+                        this.pwt$schedulePortalTeleport(level);
-+                    } else {
-+                        TeleportTransition teleportTransition = this.portalProcess.getPortalDestination(level, this);
-+                        if (teleportTransition != null) {
-+                            this.teleportToPortalDestination(level, teleportTransition);
-+                        }
++                    TeleportTransition teleportTransition = org.dreeam.leaf.async.world.ParallelPortal.destinationOrSchedule(this, level); // Leaf - SparklyPaper - parallel world ticking
+                     if (teleportTransition != null) {
+                         this.teleportToPortalDestination(level, teleportTransition);
                      }
-+                    // Leaf end - SparklyPaper - parallel world ticking
- 
-                     profiler.pop();
-                 } else if (this.portalProcess.hasExpired()) {
-@@ -3786,11 +3792,41 @@ public abstract class Entity
+@@ -3786,7 +3786,7 @@ public abstract class Entity
  
      public void teleportToPortalDestination(final ServerLevel level, final TeleportTransition teleportTransition) {
          ServerLevel newLevel = teleportTransition.newLevel();
 -        if (level.isAllowedToEnterPortal(newLevel) && (newLevel.dimension() == level.dimension() || this.canTeleport(level, newLevel))) {
-+        if (this.canTeleportToPortalDestination(level, newLevel)) { // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.async.world.ParallelPortal.canTeleport(this, level, newLevel)) { // Leaf - SparklyPaper - parallel world ticking
              this.teleport(teleportTransition);
          }
      }
- 
-+    // Leaf start - SparklyPaper - parallel world ticking - mark pending teleport to prevent clearing portal process
-+    private boolean canTeleportToPortalDestination(final ServerLevel level, final ServerLevel newLevel) {
-+        return level.isAllowedToEnterPortal(newLevel) && (newLevel.dimension() == level.dimension() || this.canTeleport(level, newLevel));
-+    }
-+
-+    private void pwt$schedulePortalTeleport(final ServerLevel level) {
-+        this.portalProcess.setParallelAsScheduled();
-+        this.getBukkitEntity().taskScheduler.schedule(entity -> {
-+            final PortalProcessor portal = entity.portalProcess;
-+            if (portal == null) {
-+                return;
-+            }
-+
-+            if (portal.isParallelCancelledByPlugin()) {
-+                entity.portalProcess = null;
-+                return;
-+            }
-+
-+            TeleportTransition portalDestination = portal.getPortalDestination(level, entity);
-+            // The scheduler can supply a replacement entity, but canTeleport checks the original.
-+            if (portalDestination != null && this.canTeleportToPortalDestination(level, portalDestination.newLevel())) {
-+                entity.teleport(portalDestination);
-+            }
-+            if (entity.portalProcess != null) {
-+                entity.portalProcess.confirmParallelAsHandled();
-+            }
-+        }, null, 0);
-+    }
-+    // Leaf end - SparklyPaper - parallel world ticking - mark pending teleport to prevent clearing portal process
-+
-     public int getDimensionChangingDelay() {
-         Entity firstPassenger = this.getFirstPassenger();
-         return firstPassenger instanceof ServerPlayer ? firstPassenger.getDimensionChangingDelay() : 300;
-@@ -4380,6 +4416,7 @@ public abstract class Entity
+@@ -4380,6 +4380,7 @@ public abstract class Entity
      }
  
      private @Nullable Entity teleportCrossDimension(final ServerLevel oldLevel, final ServerLevel newLevel, final TeleportTransition transition) {
@@ -939,21 +890,17 @@ index 14d4d52c86fa014be034e22deafab68c0eaaacb7..ae5b8fa9a06d498c56cbcf4cb56bda46
                  } else {
                      Entity newOwner = owner.teleport(
 diff --git a/net/minecraft/world/inventory/AbstractContainerMenu.java b/net/minecraft/world/inventory/AbstractContainerMenu.java
-index 1931bfb7021c75ce32133646da9e7466ff624551..b12e9e1878a64e211de59b80d4280265394fba14 100644
+index 1931bfb7021c75ce32133646da9e7466ff624551..07b8918653a4f6d9c6bc088957b96ba9ef782f3b 100644
 --- a/net/minecraft/world/inventory/AbstractContainerMenu.java
 +++ b/net/minecraft/world/inventory/AbstractContainerMenu.java
-@@ -97,8 +97,14 @@ public abstract class AbstractContainerMenu {
+@@ -97,8 +97,10 @@ public abstract class AbstractContainerMenu {
  
      public void startOpen() {}
      // CraftBukkit end
 +    public Throwable containerCreationStacktrace; // Leaf - SparklyPaper - parallel world ticking (debugging)
  
      protected AbstractContainerMenu(final @Nullable MenuType<?> menuType, final int containerId) {
-+        // Leaf start - SparklyPaper - parallel world ticking (debugging)
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.logContainerCreationStacktraces) {
-+            this.containerCreationStacktrace = new Throwable();
-+        }
-+        // Leaf end - SparklyPaper - parallel world ticking (debugging)
++        if (org.dreeam.leaf.async.world.ParallelTickDiagnostics.traceContainers()) this.containerCreationStacktrace = new Throwable(); // Leaf - SparklyPaper - parallel world ticking
          this.menuType = menuType;
          this.containerId = containerId;
      }
@@ -1198,19 +1145,14 @@ index 5564a54f23aab158b9506325953ec70cab55c961..186a3cd744dfda0ef45389e27d22f304
                  if (!capturedBlockStates.isEmpty()) {
                      org.bukkit.Location location = org.bukkit.craftbukkit.util.CraftLocation.toBukkit(pos, level);
 diff --git a/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java b/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java
-index c2f8479eef826efca3ed2993973b2cfc2c51ed00..3e7873e159cd4e81690626fa0f41bde2c656996e 100644
+index c2f8479eef826efca3ed2993973b2cfc2c51ed00..7cee09860c74e4f44f11aca6d588ce3430d9102b 100644
 --- a/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java
 +++ b/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java
-@@ -72,6 +72,12 @@ public abstract class BaseContainerBlockEntity extends BlockEntity implements Co
+@@ -72,6 +72,7 @@ public abstract class BaseContainerBlockEntity extends BlockEntity implements Co
      protected abstract Component getDefaultName();
  
      public boolean canOpen(final Player player) {
-+        // Leaf start - SparklyPaper - parallel world ticking (see: PARALLEL_NOTES.md - Opening an inventory after a world switch)
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && player instanceof net.minecraft.server.level.ServerPlayer serverPlayer && this.getLevel() != serverPlayer.level()) {
-+            net.minecraft.server.MinecraftServer.LOGGER.warn("Player {} ({}) attempted to open a BlockEntity @ {} {}, {}, {} while they were in a different world {} than the block themselves!", serverPlayer.getScoreboardName(), serverPlayer.getStringUUID(), this.getLevel().getWorld().getName(), this.getBlockPos().getX(), this.getBlockPos().getY(), this.getBlockPos().getZ(), serverPlayer.level().getWorld().getName());
-+            return false;
-+        }
-+        // Leaf end - SparklyPaper - parallel world ticking (see: PARALLEL_NOTES.md - Opening an inventory after a world switch)
++        if (!org.dreeam.leaf.async.world.ParallelTickDiagnostics.checkContainerWorld(this, player)) return false; // Leaf - SparklyPaper - parallel world ticking
          return org.bukkit.craftbukkit.event.CraftEventFactory.callBlockLockCheckEvent(this, this.lockKey, this.getDisplayName(), player); // Paper - Call BlockLockCheckEvent
      }
  
