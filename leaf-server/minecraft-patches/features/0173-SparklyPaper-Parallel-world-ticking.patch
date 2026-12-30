@@ -131,37 +131,22 @@ index 58934667245db79ebdc650695a24762b810f2520..0e3ebada611eced84eae2d43188d5e40
              }
          }
 diff --git a/io/papermc/paper/redstone/RedstoneWireTurbo.java b/io/papermc/paper/redstone/RedstoneWireTurbo.java
-index f7820568b78f630e4d234d3dfb36c2167149777a..fd1fe87bb891ad66b6edb35e9d7c363f9efa5790 100644
+index f7820568b78f630e4d234d3dfb36c2167149777a..4244f71974fcf88940971b9d6054f2ec9fa32e0a 100644
 --- a/io/papermc/paper/redstone/RedstoneWireTurbo.java
 +++ b/io/papermc/paper/redstone/RedstoneWireTurbo.java
-@@ -827,14 +827,22 @@ public final class RedstoneWireTurbo {
+@@ -827,14 +827,12 @@ public final class RedstoneWireTurbo {
          j = getMaxCurrentStrength(upd, j);
          int l = 0;
  
 -        wire.shouldSignal = false;
--        // Unfortunately, World.isBlockIndirectlyGettingPowered is complicated,
--        // and I'm not ready to try to replicate even more functionality from
--        // elsewhere in Minecraft into this accelerator.  So sadly, we must
--        // suffer the performance hit of this very expensive call.  If there
--        // is consistency to what this call returns, we may be able to cache it.
+         // Unfortunately, World.isBlockIndirectlyGettingPowered is complicated,
+         // and I'm not ready to try to replicate even more functionality from
+         // elsewhere in Minecraft into this accelerator.  So sadly, we must
+         // suffer the performance hit of this very expensive call.  If there
+         // is consistency to what this call returns, we may be able to cache it.
 -        final int k = worldIn.getBestNeighborSignal(upd.self);
 -        wire.shouldSignal = true;
-+        // Leaf start - SparklyPaper - parallel world ticking
-+        final int k;
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
-+            // This now correctly calls the (conditionally) thread-safe method in RedStoneWireBlock
-+            k = wire.getBlockSignal(worldIn, upd.self);
-+        } else {
-+            wire.shouldSignal = false;
-+            // Unfortunately, World.isBlockIndirectlyGettingPowered is complicated,
-+            // and I'm not ready to try to replicate even more functionality from
-+            // elsewhere in Minecraft into this accelerator.  So sadly, we must
-+            // suffer the performance hit of this very expensive call.  If there
-+            // is consistency to what this call returns, we may be able to cache it.
-+            k = worldIn.getBestNeighborSignal(upd.self);
-+            wire.shouldSignal = true;
-+        }
-+        // Leaf end - SparklyPaper - parallel world ticking
++        final int k = wire.getBlockSignal(worldIn, upd.self); // Leaf - SparklyPaper - parallel world ticking
  
          // The variable 'k' holds the maximum redstone power value of any adjacent blocks.
          // If 'k' has the highest level of all neighbors, then the power level of this
@@ -738,7 +723,7 @@ index b9748a392c9f76e61a1b673085b4dd74c007c70d..6774051521794990278d5ef5cf6b3dab
          for (ServerPlayer player : this.players) {
              this.createConnection(player, waypoint);
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
-index faa5f5910cad539dd636d131e6b50c1a08c55b3e..6895581374b326015970c9103934500cc4b152ab 100644
+index faa5f5910cad539dd636d131e6b50c1a08c55b3e..84989fbb5631a9a9a477e7f3afc4d4ddfb8d62c2 100644
 --- a/net/minecraft/world/entity/Entity.java
 +++ b/net/minecraft/world/entity/Entity.java
 @@ -3771,10 +3771,16 @@ public abstract class Entity
@@ -761,7 +746,7 @@ index faa5f5910cad539dd636d131e6b50c1a08c55b3e..6895581374b326015970c9103934500c
  
                      profiler.pop();
                  } else if (this.portalProcess.hasExpired()) {
-@@ -3786,11 +3792,44 @@ public abstract class Entity
+@@ -3786,11 +3792,41 @@ public abstract class Entity
  
      public void teleportToPortalDestination(final ServerLevel level, final TeleportTransition teleportTransition) {
          ServerLevel newLevel = teleportTransition.newLevel();
@@ -779,35 +764,32 @@ index faa5f5910cad539dd636d131e6b50c1a08c55b3e..6895581374b326015970c9103934500c
 +    private void pwt$schedulePortalTeleport(final ServerLevel level) {
 +        this.portalProcess.setParallelAsScheduled();
 +        this.getBukkitEntity().taskScheduler.schedule(entity -> {
-+            assert entity.portalProcess != null;
-+            // Fix NPE when portalProcess becomes null before task execution
-+            // Portal process was likely nulled out (e.g., expired) between scheduling and execution.
-+            if (entity.portalProcess == null) {
++            final PortalProcessor portal = entity.portalProcess;
++            if (portal == null) {
 +                return;
 +            }
 +
-+            if (entity.portalProcess.isParallelCancelledByPlugin()) {
++            if (portal.isParallelCancelledByPlugin()) {
 +                entity.portalProcess = null;
 +                return;
 +            }
 +
-+            TeleportTransition portalDestination = entity.portalProcess.getPortalDestination(level, entity);
++            TeleportTransition portalDestination = portal.getPortalDestination(level, entity);
 +            // The scheduler can supply a replacement entity, but canTeleport checks the original.
 +            if (portalDestination != null && this.canTeleportToPortalDestination(level, portalDestination.newLevel())) {
 +                entity.teleport(portalDestination);
 +            }
-+            // Add another null check here just in case teleport() somehow nulled it (defensive)
 +            if (entity.portalProcess != null) {
 +                entity.portalProcess.confirmParallelAsHandled();
 +            }
-+        }, entity -> {}, 0);
++        }, null, 0);
 +    }
 +    // Leaf end - SparklyPaper - parallel world ticking - mark pending teleport to prevent clearing portal process
 +
      public int getDimensionChangingDelay() {
          Entity firstPassenger = this.getFirstPassenger();
          return firstPassenger instanceof ServerPlayer ? firstPassenger.getDimensionChangingDelay() : 300;
-@@ -4380,6 +4419,7 @@ public abstract class Entity
+@@ -4380,6 +4416,7 @@ public abstract class Entity
      }
  
      private @Nullable Entity teleportCrossDimension(final ServerLevel oldLevel, final ServerLevel newLevel, final TeleportTransition transition) {
