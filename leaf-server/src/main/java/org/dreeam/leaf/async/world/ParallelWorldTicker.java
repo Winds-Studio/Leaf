@@ -8,20 +8,20 @@ import org.jspecify.annotations.NullMarked;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Future;
-import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 
 @NullMarked
-public final class ParallelWorldTicker {
+public final class ParallelWorldTicker implements AutoCloseable {
     private static final Comparator<ServerLevel> HEAVIEST_FIRST = (a, b) -> Long.compare(b.pwt$lastTickNanos, a.pwt$lastTickNanos);
 
     private final MinecraftServer server;
     private final BiConsumer<ServerLevel, BooleanSupplier> tickLevel;
     private final ArrayList<ServerLevel> submitOrder = new ArrayList<>();
-    private final ArrayList<Future<ServerLevel>> pendingTicks = new ArrayList<>();
+    private final ArrayList<WorldTick> pendingTicks = new ArrayList<>();
 
     public ParallelWorldTicker(final MinecraftServer server, final BiConsumer<ServerLevel, BooleanSupplier> tickLevel) {
         this.server = server;
@@ -40,39 +40,74 @@ public final class ParallelWorldTicker {
     }
 
     public void submit(final ServerLevel level, final BooleanSupplier haveTime, final boolean skipHopperEvents) throws InterruptedException {
-        this.server.serverLevelTickingSemaphore.acquire();
-        try {
-            this.pendingTicks.add(level.tickExecutor.submit(() -> {
-                try {
-                    bindChunkCaches(level);
-                    final var thread = (TickThread.ServerLevelTickThread) Thread.currentThread();
-                    thread.currentTickingServerLevel = level;
-                    thread.skipHopperEvents = skipHopperEvents;
-                    this.tickLevel.accept(level, haveTime);
-                    return level;
-                } finally {
-                    final var thread = TickThread.currentServerLevelTickThread();
-                    if (thread != null) {
-                        thread.currentTickingServerLevel = null;
-                    }
-                    this.server.serverLevelTickingSemaphore.release();
+        final WorldTick tick = new WorldTick(level, () -> {
+            try {
+                bindChunkCaches(level);
+                final var thread = (TickThread.ServerLevelTickThread) Thread.currentThread();
+                thread.currentTickingServerLevel = level;
+                thread.skipHopperEvents = skipHopperEvents;
+                this.tickLevel.accept(level, haveTime);
+                return null;
+            } finally {
+                final var thread = TickThread.currentServerLevelTickThread();
+                if (thread != null) {
+                    thread.currentTickingServerLevel = null;
                 }
-            }));
-        } catch (RejectedExecutionException rejected) {
+                this.server.serverLevelTickingSemaphore.release();
+            }
+        });
+        this.server.serverLevelTickingSemaphore.acquire();
+        final int index = this.pendingTicks.size();
+        try {
+            this.pendingTicks.add(tick);
+            level.tickExecutor.execute(tick);
+        } catch (RuntimeException | Error failure) {
             this.server.serverLevelTickingSemaphore.release();
-            throw rejected;
+            if (this.pendingTicks.size() > index) {
+                this.pendingTicks.remove(index);
+            }
+            throw failure;
         }
     }
 
-    public void awaitCompletion() throws InterruptedException, ExecutionException {
+    /** close finishes this batch before shutdown can access any world, even after partial submission. */
+    @Override
+    public void close() {
+        RuntimeException failure = null;
         for (int i = 0; i < this.pendingTicks.size(); ++i) {
-            bindChunkCaches(this.pendingTicks.get(i).get());
+            final WorldTick tick = this.pendingTicks.get(i);
+            for (;;) {
+                try {
+                    tick.get();
+                    break;
+                } catch (InterruptedException | ExecutionException e) {
+                    if (failure == null) {
+                        failure = new RuntimeException(e);
+                    } else {
+                        failure.addSuppressed(e);
+                    }
+                    if (e instanceof ExecutionException) {
+                        break;
+                    }
+                    // Retry the same tick; propagate the interrupt as a cause without interrupting shutdown I/O.
+                }
+            }
+            bindChunkCaches(tick.level);
         }
-    }
-
-    public void clear() {
         this.pendingTicks.clear();
         this.submitOrder.clear();
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private static final class WorldTick extends FutureTask<Void> {
+        private final ServerLevel level;
+
+        private WorldTick(final ServerLevel level, final Callable<Void> task) {
+            super(task);
+            this.level = level;
+        }
     }
 
     // Executor submission and Future.get() publish the two non-thread-safe caches together.
