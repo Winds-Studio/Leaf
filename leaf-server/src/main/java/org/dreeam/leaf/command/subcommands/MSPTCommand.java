@@ -83,7 +83,7 @@ public final class MSPTCommand extends PermissionedLeafSubcommand {
     }
 
     private static Times eval(long[] times) {
-        long min = Integer.MAX_VALUE;
+        long min = Long.MAX_VALUE;
         long max = 0L;
         long total = 0L;
         int count = 0;
