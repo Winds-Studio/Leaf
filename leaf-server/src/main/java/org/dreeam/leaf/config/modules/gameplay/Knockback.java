@@ -29,4 +29,10 @@ public class Knockback implements ConfigModule {
 
     @ConfigInfo(name = "use-legacy-tracker-ticking")
     public static boolean useLegacyTrackerTicking =  false;
+
+    @ConfigInfo(name = "knockback-synchronization", comments = {
+        "Use grounded melee knockback when stable latency indicates the player has already landed on their client.",
+        "当稳定的延迟数据表明玩家已在客户端落地时，按地面状态计算近战击退。"
+    })
+    public static boolean knockbackSynchronization = false;
 }
