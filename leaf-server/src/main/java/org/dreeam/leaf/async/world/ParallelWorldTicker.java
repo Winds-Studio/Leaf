@@ -1,6 +1,8 @@
 package org.dreeam.leaf.async.world;
 
 import ca.spottedleaf.moonrise.common.util.TickThread;
+import io.papermc.paper.threadedregions.EntityScheduler;
+import io.papermc.paper.threadedregions.scheduler.FoliaGlobalRegionScheduler;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import org.dreeam.leaf.config.modules.async.MultithreadedTracker;
@@ -23,13 +25,27 @@ public final class ParallelWorldTicker implements AutoCloseable {
     private final BiConsumer<ServerLevel, BooleanSupplier> tickLevel;
     private final ArrayList<ServerLevel> submitOrder = new ArrayList<>();
     private final ArrayList<WorldTick> pendingTicks = new ArrayList<>();
+    private final ArrayList<EntityScheduler> deferredEntities = new ArrayList<>();
 
     public ParallelWorldTicker(final MinecraftServer server, final BiConsumer<ServerLevel, BooleanSupplier> tickLevel) {
         this.server = server;
         this.tickLevel = tickLevel;
     }
 
+    public void deferEntityTasks(final EntityScheduler scheduler) {
+        this.deferredEntities.add(scheduler);
+    }
+
     public Iterable<ServerLevel> levelsToTick() {
+        // Global callbacks may have teleported the entity since its deadline was reached.
+        for (int i = 0; i < this.deferredEntities.size(); ++i) {
+            final EntityScheduler scheduler = this.deferredEntities.get(i);
+            if (!scheduler.isRetired() && scheduler.entity.getHandleRaw().level() instanceof ServerLevel level
+                && this.server.getLevel(level.dimension()) == level && level.pwt$worldTasks != null) {
+                level.pwt$worldTasks.entities.add(scheduler);
+            }
+        }
+        this.deferredEntities.clear();
         if (this.server.levelKeys().size() <= SparklyPaperParallelWorldTicking.threads) {
             return this.server.getAllLevels();
         }
@@ -146,6 +162,21 @@ public final class ParallelWorldTicker implements AutoCloseable {
             }
         } finally {
             this.server.pwt$deliveringChunkCallbacks = false;
+        }
+    }
+
+    public static final class WorldTasks extends FoliaGlobalRegionScheduler {
+        private final ArrayList<EntityScheduler> entities = new ArrayList<>();
+
+        public void runTasks(final ServerLevel level) {
+            try {
+                this.runWorldTick();
+                for (int i = 0; i < this.entities.size(); ++i) {
+                    this.entities.get(i).runWorldTasks(level);
+                }
+            } finally {
+                this.entities.clear();
+            }
         }
     }
 

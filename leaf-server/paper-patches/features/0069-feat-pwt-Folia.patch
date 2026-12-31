@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MrlingXD <90316914+wling-art@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 01:31:16 +0800
+Subject: [PATCH] =?UTF-8?q?feat(pwt):=20=E6=8C=89=E4=B8=96=E7=95=8C?=
+ =?UTF-8?q?=E5=88=86=E5=8F=91=20Folia=20=E5=8C=BA=E5=9F=9F=E5=92=8C?=
+ =?UTF-8?q?=E5=AE=9E=E4=BD=93=E4=BB=BB=E5=8A=A1?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+
+diff --git a/src/main/java/io/papermc/paper/plugin/manager/PaperPluginInstanceManager.java b/src/main/java/io/papermc/paper/plugin/manager/PaperPluginInstanceManager.java
+index 7b520d3955f271d1dc8b38c3c0fdf0acd3a521a5..be62deb42e83c85b0070ec1d16a3cf6ee830563c 100644
+--- a/src/main/java/io/papermc/paper/plugin/manager/PaperPluginInstanceManager.java
++++ b/src/main/java/io/papermc/paper/plugin/manager/PaperPluginInstanceManager.java
+@@ -269,6 +269,13 @@ class PaperPluginInstanceManager {
+         // Paper start - Folia schedulers
+         try {
+             this.server.getGlobalRegionScheduler().cancelTasks(plugin);
++            // Leaf start - PWT Folia schedulers
++            if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.useWorldScheduler(plugin)) {
++                for (final net.minecraft.server.level.ServerLevel level : net.minecraft.server.MinecraftServer.getServer().getAllLevels()) {
++                    level.pwt$worldTasks.cancelTasks(plugin);
++                }
++            }
++            // Leaf end - PWT Folia schedulers
+         } catch (Throwable ex) {
+             this.handlePluginException("Error occurred (in the plugin loader) while cancelling global tasks for "
+                 + pluginName + " (Is it up to date?)", ex, plugin); // Paper
+diff --git a/src/main/java/io/papermc/paper/plugin/provider/configuration/PaperPluginMeta.java b/src/main/java/io/papermc/paper/plugin/provider/configuration/PaperPluginMeta.java
+index d3b3a8baca013909fa9c6204d964d7d7efeb2719..ea60925b6d4c78571d00b0377c61ddc2258cc2fd 100644
+--- a/src/main/java/io/papermc/paper/plugin/provider/configuration/PaperPluginMeta.java
++++ b/src/main/java/io/papermc/paper/plugin/provider/configuration/PaperPluginMeta.java
+@@ -52,6 +52,7 @@ public class PaperPluginMeta implements PluginMeta {
+     private String loader;
+     private List<String> provides = List.of();
+     private boolean hasOpenClassloader = false;
++    private boolean foliaSupported; // Leaf - PWT Folia schedulers
+     @Required
+     private String version;
+     private String description;
+@@ -264,6 +265,13 @@ public class PaperPluginMeta implements PluginMeta {
+         return this.loader;
+     }
+ 
++    // Leaf start - PWT Folia schedulers
++    @Override
++    public boolean isFoliaSupported() {
++        return this.foliaSupported;
++    }
++    // Leaf end - PWT Folia schedulers
++
+     public boolean hasOpenClassloader() {
+         return this.hasOpenClassloader;
+     }
+diff --git a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
+index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..f25199d2846ef0be7a416d36ae26f969d293a770 100644
+--- a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
++++ b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
+@@ -40,7 +40,7 @@ public final class EntityScheduler {
+      */
+     public final CraftEntity entity;
+ 
+-    private static final record ScheduledTask(Consumer<? extends Entity> run, Consumer<? extends Entity> retired) {}
++    private static final record ScheduledTask(Consumer<? extends Entity> run, Consumer<? extends Entity> retired, boolean worldTask) {} // Leaf - PWT Folia schedulers
+ 
+     private long tickCount = 0L;
+     private static final long RETIRED_TICK_COUNT = -1L;
+@@ -199,9 +199,16 @@ public final class EntityScheduler {
+      *         since the scheduler has been retired.
+      */
+     public boolean schedule(final Consumer<? extends Entity> run, final Consumer<? extends Entity> retired, final long delay) {
++        // Leaf start - PWT Folia schedulers
++        // Internal transfers and portal completions must stay on the server thread.
++        return this.schedule(run, retired, delay, false);
++    }
++
++    public boolean schedule(final Consumer<? extends Entity> run, final Consumer<? extends Entity> retired, final long delay, final boolean worldTask) {
+         Objects.requireNonNull(run, "Run task may not be null");
+ 
+-        final ScheduledTask task = new ScheduledTask(run, retired);
++        final ScheduledTask task = new ScheduledTask(run, retired, worldTask);
++        // Leaf end - PWT Folia schedulers
+         synchronized (this.stateLock) {
+             if (this.tickCount == RETIRED_TICK_COUNT) {
+                 return false;
+@@ -263,6 +270,13 @@ public final class EntityScheduler {
+             final ScheduledTask task = this.currentlyExecuting.pollFirst();
+ 
+             if (this.tickCount != RETIRED_TICK_COUNT) {
++                // Leaf start - PWT Folia schedulers
++                if (task.worldTask) {
++                    // Keep due tasks visible to retire() until their owner actually runs them.
++                    this.currentlyExecuting.addLast(task);
++                    continue;
++                }
++                // Leaf end - PWT Folia schedulers
+                 ((Consumer<Entity>)task.run).accept(thisEntity);
+             } else {
+                 // retired synchronously
+@@ -272,6 +286,23 @@ public final class EntityScheduler {
+         }
+     }
+ 
++    // Leaf start - PWT Folia schedulers
++    public boolean hasWorldTasks() {
++        return !this.currentlyExecuting.isEmpty();
++    }
++
++    public void runWorldTasks(final net.minecraft.server.level.ServerLevel owner) {
++        while (!this.currentlyExecuting.isEmpty() && !this.isRetired()) {
++            final Entity handle = this.entity.getHandleRaw();
++            if (!this.currentlyExecuting.getFirst().worldTask || handle.level() != owner || handle.isRemoved()) {
++                break;
++            }
++            final ScheduledTask task = this.currentlyExecuting.removeFirst();
++            ((Consumer<Entity>)task.run).accept(handle);
++        }
++    }
++    // Leaf end - PWT Folia schedulers
++
+     public static final class EntitySchedulerTickList {
+ 
+         private static final EntityScheduler[] ENTITY_SCHEDULER_ARRAY = new EntityScheduler[0];
+diff --git a/src/main/java/io/papermc/paper/threadedregions/scheduler/FallbackRegionScheduler.java b/src/main/java/io/papermc/paper/threadedregions/scheduler/FallbackRegionScheduler.java
+index 94056d61a304ee012ae1828a33412516095f996f..795dd6e5c0749f30347337f24306e5af95f0318b 100644
+--- a/src/main/java/io/papermc/paper/threadedregions/scheduler/FallbackRegionScheduler.java
++++ b/src/main/java/io/papermc/paper/threadedregions/scheduler/FallbackRegionScheduler.java
+@@ -8,23 +8,33 @@ import java.util.function.Consumer;
+ 
+ public final class FallbackRegionScheduler implements RegionScheduler {
+ 
++    // Leaf start - PWT Folia schedulers
++    private static GlobalRegionScheduler scheduler(final Plugin plugin, final World world) {
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.useWorldScheduler(plugin)
++            && world instanceof org.bukkit.craftbukkit.CraftWorld craftWorld) {
++            return craftWorld.getHandle().pwt$worldTasks;
++        }
++        return plugin.getServer().getGlobalRegionScheduler();
++    }
++    // Leaf end - PWT Folia schedulers
++
+     @Override
+     public void execute(@NotNull final Plugin plugin, @NotNull final World world, final int chunkX, final int chunkZ, @NotNull final Runnable run) {
+-        plugin.getServer().getGlobalRegionScheduler().execute(plugin, run);
++        scheduler(plugin, world).execute(plugin, run); // Leaf - PWT Folia schedulers
+     }
+ 
+     @Override
+     public @NotNull ScheduledTask run(@NotNull final Plugin plugin, @NotNull final World world, final int chunkX, final int chunkZ, @NotNull final Consumer<ScheduledTask> task) {
+-        return plugin.getServer().getGlobalRegionScheduler().run(plugin, task);
++        return scheduler(plugin, world).run(plugin, task); // Leaf - PWT Folia schedulers
+     }
+ 
+     @Override
+     public @NotNull ScheduledTask runDelayed(@NotNull final Plugin plugin, @NotNull final World world, final int chunkX, final int chunkZ, @NotNull final Consumer<ScheduledTask> task, final long delayTicks) {
+-        return plugin.getServer().getGlobalRegionScheduler().runDelayed(plugin, task, delayTicks);
++        return scheduler(plugin, world).runDelayed(plugin, task, delayTicks); // Leaf - PWT Folia schedulers
+     }
+ 
+     @Override
+     public @NotNull ScheduledTask runAtFixedRate(@NotNull final Plugin plugin, @NotNull final World world, final int chunkX, final int chunkZ, @NotNull final Consumer<ScheduledTask> task, final long initialDelayTicks, final long periodTicks) {
+-        return plugin.getServer().getGlobalRegionScheduler().runAtFixedRate(plugin, task, initialDelayTicks, periodTicks);
++        return scheduler(plugin, world).runAtFixedRate(plugin, task, initialDelayTicks, periodTicks); // Leaf - PWT Folia schedulers
+     }
+ }
+diff --git a/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaEntityScheduler.java b/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaEntityScheduler.java
+index 45cf8599aa5d5c7f1b44702da26fa9869e952eec..77a71b00c87649f77c4b6c9d508a1876f8f4e994 100644
+--- a/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaEntityScheduler.java
++++ b/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaEntityScheduler.java
+@@ -42,7 +42,7 @@ public final class FoliaEntityScheduler implements EntityScheduler {
+         final Consumer<? extends Entity> runNMS = wrap(plugin, run);
+         final Consumer<? extends Entity> runRetired = retired == null ? null : wrap(plugin, retired);
+ 
+-        return this.entity.taskScheduler.schedule(runNMS, runRetired, delay);
++        return this.entity.taskScheduler.schedule(runNMS, runRetired, delay, org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.useWorldScheduler(plugin)); // Leaf - PWT Folia schedulers
+     }
+ 
+     @Override
+@@ -108,7 +108,7 @@ public final class FoliaEntityScheduler implements EntityScheduler {
+     }
+ 
+     private boolean scheduleInternal(final EntityScheduledTask ret, final long delay) {
+-        return this.entity.taskScheduler.schedule(ret, ret, delay);
++        return this.entity.taskScheduler.schedule(ret, ret, delay, org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.useWorldScheduler(ret.plugin)); // Leaf - PWT Folia schedulers
+     }
+ 
+     private final class EntityScheduledTask implements ScheduledTask, Consumer<Entity> {
+diff --git a/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaGlobalRegionScheduler.java b/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaGlobalRegionScheduler.java
+index 922d82af5289db65f562da82eb51c0a4eb7a3107..e33b5fbaf475a7cfdaca6fb07e67dfb6328ee3db 100644
+--- a/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaGlobalRegionScheduler.java
++++ b/src/main/java/io/papermc/paper/threadedregions/scheduler/FoliaGlobalRegionScheduler.java
+@@ -17,8 +17,44 @@ public class FoliaGlobalRegionScheduler implements GlobalRegionScheduler {
+     private final Object stateLock = new Object();
+     private final Long2ObjectOpenHashMap<List<GlobalScheduledTask>> tasksByDeadline = new Long2ObjectOpenHashMap<>();
+ 
++    // Leaf start - PWT Folia schedulers
++    private volatile List<GlobalScheduledTask> prepared;
++    private boolean closed;
++
+     public void tick() {
++        this.runTasks(this.takeDueTasks());
++    }
++
++    // Snapshot every world's deadlines before any world can submit to another.
++    public void prepareWorldTick() {
++        this.prepared = this.takeDueTasks();
++    }
++
++    public void runWorldTick() {
++        try {
++            this.runTasks(this.prepared);
++        } finally {
++            this.prepared = null;
++        }
++    }
++
++    public void closeWorld() {
++        synchronized (this.stateLock) {
++            this.closed = true;
++            if (this.prepared != null) {
++                for (final GlobalScheduledTask task : this.prepared) task.cancel();
++                this.prepared = null;
++            }
++            for (final List<GlobalScheduledTask> tasks : this.tasksByDeadline.values()) {
++                for (final GlobalScheduledTask task : tasks) task.cancel();
++            }
++            this.tasksByDeadline.clear();
++        }
++    }
++
++    private List<GlobalScheduledTask> takeDueTasks() {
+         final List<GlobalScheduledTask> run;
++        // Leaf end - PWT Folia schedulers
+         synchronized (this.stateLock) {
+             ++this.tickCount;
+             if (this.tasksByDeadline.isEmpty()) {
+@@ -28,6 +64,12 @@ public class FoliaGlobalRegionScheduler implements GlobalRegionScheduler {
+             }
+         }
+ 
++        // Leaf start - PWT Folia schedulers
++        return run;
++    }
++
++    private void runTasks(final List<GlobalScheduledTask> run) {
++        // Leaf end - PWT Folia schedulers
+         if (run == null) {
+             return;
+         }
+@@ -109,6 +151,14 @@ public class FoliaGlobalRegionScheduler implements GlobalRegionScheduler {
+ 
+         final List<GlobalScheduledTask> toCancel = new ArrayList<>();
+         synchronized (this.stateLock) {
++            // Leaf start - PWT Folia schedulers
++            final List<GlobalScheduledTask> ready = this.prepared;
++            if (ready != null) {
++                for (final GlobalScheduledTask task : ready) {
++                    if (task.plugin == plugin) toCancel.add(task);
++                }
++            }
++            // Leaf end - PWT Folia schedulers
+             for (final List<GlobalScheduledTask> tasks : this.tasksByDeadline.values()) {
+                 for (int i = 0, len = tasks.size(); i < len; ++i) {
+                     final GlobalScheduledTask task = tasks.get(i);
+@@ -127,6 +177,12 @@ public class FoliaGlobalRegionScheduler implements GlobalRegionScheduler {
+     private void scheduleInternal(final GlobalScheduledTask task, final long delay) {
+         // note: delay > 0
+         synchronized (this.stateLock) {
++            // Leaf start - PWT Folia schedulers
++            if (this.closed) {
++                task.cancel();
++                return;
++            }
++            // Leaf end - PWT Folia schedulers
+             this.tasksByDeadline.computeIfAbsent(this.tickCount + delay, (final long keyInMap) -> {
+                 return new ArrayList<>();
+             }).add(task);
+diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+index e77293a8fcd2fcc3df97a158b597d25db58d7d98..909a13081b5a20d63a67311250824556164db6a5 100644
+--- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
++++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
+@@ -368,6 +368,11 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public final boolean isGlobalTickThread() {
++        // Leaf start - PWT Folia schedulers
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.worldSchedulerEnabled()) {
++            return Thread.currentThread() == this.console.getRunningThread();
++        }
++        // Leaf end - PWT Folia schedulers
+         return ca.spottedleaf.moonrise.common.util.TickThread.isTickThread();
+     }
+     // Paper end - Folia reagion threading API
+diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftFuture.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftFuture.java
+index c587adad59667f34bae8934a71a25f1b3061ffb2..28e57a0066b5405e3c674d1d1c7d7403efad245c 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftFuture.java
++++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftFuture.java
+@@ -50,6 +50,13 @@ class CraftFuture<T> extends CraftTask implements Future<T> {
+         long timestamp = timeout > 0 ? System.currentTimeMillis() : 0L;
+         while (true) {
+             if (period == CraftTask.NO_REPEATING || period == CraftTask.PROCESS_FOR_FUTURE) {
++                // Leaf start - PWT Folia schedulers
++                // The server thread cannot execute the callable until this world has finished ticking.
++                if (ca.spottedleaf.moonrise.common.util.TickThread.isServerLevelTickThread()
++                    && org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.useWorldScheduler(this.getOwner())) {
++                    throw new IllegalStateException("Cannot wait for callSyncMethod from a world tick thread");
++                }
++                // Leaf end - PWT Folia schedulers
+                 this.wait(timeout);
+                 period = this.getPeriod();
+                 if (period == CraftTask.NO_REPEATING || period == CraftTask.PROCESS_FOR_FUTURE) {
+diff --git a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+index 610a77d6c3e9c64724b779c29f99caf11aa3b3c5..2a0f7ca3d89cbe696fd66505618c509428786b01 100644
+--- a/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
++++ b/src/main/java/org/bukkit/craftbukkit/scheduler/CraftScheduler.java
+@@ -521,11 +521,12 @@ public class CraftScheduler implements BukkitScheduler {
+         }
+         // Paper end
+         task.setNextRun(this.currentTick + delay);
+-        // Leaf start - SparklyPaper - parallel world ticking - run one-shot sync tasks from a Level Tick Thread inline to avoid deadlocks (e.g. MythicMobs callSyncAndJoin), but not inside a chunk-system critical section
++        // Leaf start - SparklyPaper - parallel world ticking - retain inline execution for legacy plugins outside chunk-system critical sections
+         if (task.isSync() && task.getTaskId() != -1 && delay == 0L && task.getPeriod() == CraftTask.NO_REPEATING) {
+             final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
+             final net.minecraft.server.level.ServerLevel level = thread == null ? null : thread.currentTickingServerLevel;
+-            if (level != null && !level.moonrise$getChunkTaskScheduler().chunkHolderManager.areTicketUpdatesBlocked()) {
++            if (level != null && !org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.useWorldScheduler(task.getOwner())
++                && !level.moonrise$getChunkTaskScheduler().chunkHolderManager.areTicketUpdatesBlocked()) {
+                 task.run();
+                 return task;
+             }
