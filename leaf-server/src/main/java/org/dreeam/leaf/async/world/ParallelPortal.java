@@ -73,8 +73,4 @@ public final class ParallelPortal {
             }
         }
     }
-
-    public static boolean canTeleport(final Entity source, final ServerLevel from, final ServerLevel to) {
-        return from.isAllowedToEnterPortal(to) && (to.dimension() == from.dimension() || source.canTeleport(from, to));
-    }
 }

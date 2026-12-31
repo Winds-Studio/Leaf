@@ -58,15 +58,15 @@ public final class ParallelWorldTicker implements AutoCloseable {
 
     public void submit(final ServerLevel level, final BooleanSupplier haveTime, final boolean skipHopperEvents) throws InterruptedException {
         final WorldTick tick = new WorldTick(level, () -> {
+            TickThread.ServerLevelTickThread thread = null;
             try {
+                thread = (TickThread.ServerLevelTickThread) Thread.currentThread();
                 bindChunkCaches(level);
-                final var thread = (TickThread.ServerLevelTickThread) Thread.currentThread();
                 thread.currentTickingServerLevel = level;
                 thread.skipHopperEvents = skipHopperEvents;
                 this.tickLevel.accept(level, haveTime);
                 return null;
             } finally {
-                final var thread = TickThread.currentServerLevelTickThread();
                 if (thread != null) {
                     thread.currentTickingServerLevel = null;
                 }

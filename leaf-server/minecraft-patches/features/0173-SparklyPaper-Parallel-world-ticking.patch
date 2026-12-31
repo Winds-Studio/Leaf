@@ -921,10 +921,18 @@ index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..0757553b2603a945f3652e5fffc32238
          // Paper end - Inventory close reason
          this.connection.send(new ClientboundContainerClosePacket(this.containerMenu.containerId));
 diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
-index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..61339664cf5ebc25b0c2669307a584312dc67ef6 100644
+index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..ecd7d2ce7719975e65091ef39897fc75d6bafd20 100644
 --- a/net/minecraft/server/players/PlayerList.java
 +++ b/net/minecraft/server/players/PlayerList.java
-@@ -160,6 +160,7 @@ public abstract class PlayerList {
+@@ -117,6 +117,7 @@ public abstract class PlayerList {
+     private final MinecraftServer server;
+     private final List<ServerPlayer> players = new java.util.concurrent.CopyOnWriteArrayList(); // CraftBukkit - ArrayList -> CopyOnWriteArrayList: Iterator safety
+     private final Map<UUID, ServerPlayer> playersByUUID = Maps.newHashMap();
++    private final Set<ServerPlayer> pwt$respawning = Sets.newIdentityHashSet(); // Leaf - SparklyPaper - parallel world ticking
+     private final ServerPlayer[][] sendAllPlayerInfoBuckets = new ServerPlayer[SEND_PLAYER_INFO_INTERVAL][]; // Gale - Purpur - spread out sending all player info
+     private final Map<NameAndId, PermissionLevel> playerPermissions = Maps.newHashMap();
+     private final UserBanList bans;
+@@ -160,6 +161,7 @@ public abstract class PlayerList {
      abstract public void loadAndSaveFiles(); // Paper - fix converting txt to json file; moved from DedicatedPlayerList constructor
  
      public void placeNewPlayer(final Connection connection, final ServerPlayer player, final CommonListenerCookie cookie) {
@@ -932,22 +940,45 @@ index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..61339664cf5ebc25b0c2669307a58431
          player.isRealPlayer = true; // Paper
          player.loginTime = System.currentTimeMillis(); // Paper - Replace OfflinePlayer#getLastPlayed
          NameAndId gameProfile = player.nameAndId();
-@@ -618,6 +619,14 @@ public abstract class PlayerList {
+@@ -618,10 +620,37 @@ public abstract class PlayerList {
  
      // Paper start - respawn event
      public ServerPlayer respawn(final ServerPlayer serverPlayer, final boolean keepAllPlayerData, final Entity.RemovalReason removalReason, final org.bukkit.event.player.PlayerRespawnEvent.RespawnReason respawnReason) {
 +        // Leaf start - SparklyPaper - parallel world ticking
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && !this.server.isSameThread()) {
-+            // Respawning is a complex operation that modifies global player lists and can interact with multiple
-+            // worlds. It must be executed on the main server thread to ensure thread safety. We block the
-+            // calling (world) thread to wait for the result, preserving the synchronous API contract of this method.
-+            return this.server.submit(() -> this.respawn(serverPlayer, keepAllPlayerData, removalReason, respawnReason)).join();
++        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
++            return this.respawnInternal(serverPlayer, keepAllPlayerData, removalReason, respawnReason);
 +        }
++        // Packet handlers use the result immediately; only the void Spigot entry point can defer the request.
++        if (Thread.currentThread() != this.server.getRunningThread()) {
++            throw new IllegalStateException("Cannot respawn a player synchronously off the main server thread");
++        }
++        if (!this.pwt$canRespawn(serverPlayer) || !this.pwt$respawning.add(serverPlayer)) {
++            return serverPlayer;
++        }
++        try {
++            return this.respawnInternal(serverPlayer, keepAllPlayerData, removalReason, respawnReason);
++        } finally {
++            this.pwt$respawning.remove(serverPlayer);
++        }
++    }
++
++    private boolean pwt$canRespawn(final ServerPlayer player) {
++        return this.server.isRunning() && !this.server.isStopped() && !this.server.hasStopped()
++            && this.playersByUUID.get(player.getUUID()) == player && player.connection.isAcceptingMessages()
++            && !player.connection.connection.handleConnectionDisconnectOnNextTick;
++    }
++
++    private ServerPlayer respawnInternal(final ServerPlayer serverPlayer, final boolean keepAllPlayerData, final Entity.RemovalReason removalReason, final org.bukkit.event.player.PlayerRespawnEvent.RespawnReason respawnReason) {
 +        // Leaf end - SparklyPaper - parallel world ticking
          ServerPlayer.RespawnResult result = serverPlayer.findRespawnPositionAndUseSpawnBlock0(!keepAllPlayerData, TeleportTransition.DO_NOTHING, respawnReason);
          if (result == null) { // disconnected player during the respawn event
              return serverPlayer;
-@@ -631,6 +640,7 @@ public abstract class PlayerList {
+         }
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && !this.pwt$canRespawn(serverPlayer)) return serverPlayer; // Leaf - SparklyPaper - parallel world ticking
+         TeleportTransition respawnInfo = result.transition();
+         Level fromLevel = serverPlayer.level();
+         // Paper end - respawn event
+@@ -631,6 +660,7 @@ public abstract class PlayerList {
          serverPlayer.level().removePlayerImmediately(serverPlayer, removalReason);
          ServerLevel level = respawnInfo.newLevel();
          ServerPlayer player = serverPlayer; // Paper - TODO - recreate instance
@@ -1031,7 +1062,7 @@ index b9748a392c9f76e61a1b673085b4dd74c007c70d..6774051521794990278d5ef5cf6b3dab
          for (ServerPlayer player : this.players) {
              this.createConnection(player, waypoint);
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
-index faa5f5910cad539dd636d131e6b50c1a08c55b3e..93fd7f4043f3ee160b54db5f6dd613aff90c565a 100644
+index faa5f5910cad539dd636d131e6b50c1a08c55b3e..9384c295bc163343605d492fe6ebf0f05ac2cbd3 100644
 --- a/net/minecraft/world/entity/Entity.java
 +++ b/net/minecraft/world/entity/Entity.java
 @@ -3771,7 +3771,7 @@ public abstract class Entity
@@ -1043,15 +1074,6 @@ index faa5f5910cad539dd636d131e6b50c1a08c55b3e..93fd7f4043f3ee160b54db5f6dd613af
                      if (teleportTransition != null) {
                          this.teleportToPortalDestination(level, teleportTransition);
                      }
-@@ -3786,7 +3786,7 @@ public abstract class Entity
- 
-     public void teleportToPortalDestination(final ServerLevel level, final TeleportTransition teleportTransition) {
-         ServerLevel newLevel = teleportTransition.newLevel();
--        if (level.isAllowedToEnterPortal(newLevel) && (newLevel.dimension() == level.dimension() || this.canTeleport(level, newLevel))) {
-+        if (org.dreeam.leaf.async.world.ParallelPortal.canTeleport(this, level, newLevel)) { // Leaf - SparklyPaper - parallel world ticking
-             this.teleport(teleportTransition);
-         }
-     }
 @@ -4380,6 +4380,7 @@ public abstract class Entity
      }
  
@@ -1061,18 +1083,21 @@ index faa5f5910cad539dd636d131e6b50c1a08c55b3e..93fd7f4043f3ee160b54db5f6dd613af
          List<Entity> newPassengers = new ArrayList<>(oldPassengers.size());
          this.ejectPassengers();
 diff --git a/net/minecraft/world/entity/PortalProcessor.java b/net/minecraft/world/entity/PortalProcessor.java
-index 7ec15f3d3a770e1e9e2fbac29dd38e947bb07091..a7570cee21e4767dd5a3de37cae717730c87acb7 100644
+index 7ec15f3d3a770e1e9e2fbac29dd38e947bb07091..9ce6f8823d477b73147644dd87e21ce968978823 100644
 --- a/net/minecraft/world/entity/PortalProcessor.java
 +++ b/net/minecraft/world/entity/PortalProcessor.java
-@@ -11,6 +11,7 @@ public class PortalProcessor {
+@@ -11,6 +11,10 @@ public class PortalProcessor {
      private BlockPos entryPosition;
      private int portalTime;
      private boolean insidePortalThisTick;
-+    private ParallelPendingTeleportState pendingTeleport = ParallelPendingTeleportState.INACTIVE; // Leaf - SparklyPaper - parallel world ticking - prevent clearing portal process
++    // Leaf start - SparklyPaper - parallel world ticking - prevent clearing portal process
++    private ParallelPendingTeleportState pendingTeleport = ParallelPendingTeleportState.INACTIVE;
++    private int parallelTeleportId;
++    // Leaf end - SparklyPaper - parallel world ticking - prevent clearing portal process
  
      public PortalProcessor(final Portal portal, final BlockPos portalEntryPosition) {
          this.portal = portal;
-@@ -19,6 +20,7 @@ public class PortalProcessor {
+@@ -19,6 +23,7 @@ public class PortalProcessor {
      }
  
      public boolean processPortalTeleportation(final ServerLevel serverLevel, final Entity entity, final boolean allowedToTeleport) {
@@ -1080,7 +1105,7 @@ index 7ec15f3d3a770e1e9e2fbac29dd38e947bb07091..a7570cee21e4767dd5a3de37cae71773
          if (!this.insidePortalThisTick) {
              this.decayTick();
              return false;
-@@ -41,7 +43,7 @@ public class PortalProcessor {
+@@ -41,7 +46,7 @@ public class PortalProcessor {
      }
  
      public boolean hasExpired() {
@@ -1089,7 +1114,7 @@ index 7ec15f3d3a770e1e9e2fbac29dd38e947bb07091..a7570cee21e4767dd5a3de37cae71773
      }
  
      public BlockPos getEntryPosition() {
-@@ -67,4 +69,36 @@ public class PortalProcessor {
+@@ -67,4 +72,41 @@ public class PortalProcessor {
      public boolean isSamePortal(final Portal portal) {
          return this.portal == portal;
      }
@@ -1107,7 +1132,12 @@ index 7ec15f3d3a770e1e9e2fbac29dd38e947bb07091..a7570cee21e4767dd5a3de37cae71773
 +        return this.pendingTeleport == ParallelPendingTeleportState.CANCELLED;
 +    }
 +
++    public int getParallelTeleportId() {
++        return this.parallelTeleportId;
++    }
++
 +    public void setParallelAsScheduled() {
++        ++this.parallelTeleportId;
 +        this.pendingTeleport = ParallelPendingTeleportState.PENDING;
 +    }
 +
@@ -1365,7 +1395,7 @@ index fefb4e7a3bf922be16cf7fb6b70c0689867dd963..ea2023b9f4511d47968521a9b6686f3d
                  return value;
              })
 diff --git a/net/minecraft/world/level/block/RedstoneWireBlock.java b/net/minecraft/world/level/block/RedstoneWireBlock.java
-index ede64a0afbcdc41e60c3f2f5917c89f09b888433..e66e8813a4e0bb5c176c2be85c5902e3c72ec681 100644
+index ede64a0afbcdc41e60c3f2f5917c89f09b888433..5439b3867256ae625297d556a080ab296cd9bfb8 100644
 --- a/net/minecraft/world/level/block/RedstoneWireBlock.java
 +++ b/net/minecraft/world/level/block/RedstoneWireBlock.java
 @@ -65,6 +65,18 @@ public class RedstoneWireBlock extends Block {
@@ -1395,28 +1425,44 @@ index ede64a0afbcdc41e60c3f2f5917c89f09b888433..e66e8813a4e0bb5c176c2be85c5902e3
              turbo.updateSurroundingRedstone(worldIn, pos, state, source);
              return;
          }
-@@ -327,6 +340,20 @@ public class RedstoneWireBlock extends Block {
+@@ -327,10 +340,33 @@ public class RedstoneWireBlock extends Block {
      }
  
      public int getBlockSignal(final Level level, final BlockPos pos) {
 +        // Leaf start - SparklyPaper - parallel world ticking
 +        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
 +        if (thread != null) {
++            final boolean previous = thread.redstoneShouldSignal;
 +            thread.redstoneShouldSignal = false;
-+            final int blockSignal = level.getBestNeighborSignal(pos);
-+            thread.redstoneShouldSignal = true;
-+            return blockSignal;
++            try {
++                return level.getBestNeighborSignal(pos);
++            } finally {
++                thread.redstoneShouldSignal = previous;
++            }
 +        } else if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
++            final boolean previous = this.shouldSignalTL.get();
 +            this.shouldSignalTL.set(false);
-+            final int blockSignal = level.getBestNeighborSignal(pos);
-+            this.shouldSignalTL.set(true);
-+            return blockSignal;
++            try {
++                return level.getBestNeighborSignal(pos);
++            } finally {
++                this.shouldSignalTL.set(previous);
++            }
++        }
++        final boolean previous = this.shouldSignal;
+         this.shouldSignal = false;
+-        int blockSignal = level.getBestNeighborSignal(pos);
+-        this.shouldSignal = true;
+-        return blockSignal;
++        try {
++            return level.getBestNeighborSignal(pos);
++        } finally {
++            this.shouldSignal = previous;
 +        }
 +        // Leaf end - SparklyPaper - parallel world ticking
-         this.shouldSignal = false;
-         int blockSignal = level.getBestNeighborSignal(pos);
-         this.shouldSignal = true;
-@@ -423,12 +450,12 @@ public class RedstoneWireBlock extends Block {
+     }
+ 
+     private void checkCornerChangeAt(final Level level, final BlockPos pos) {
+@@ -423,12 +459,12 @@ public class RedstoneWireBlock extends Block {
  
      @Override
      protected int getDirectSignal(final BlockState state, final BlockGetter level, final BlockPos pos, final Direction direction) {
@@ -1431,7 +1477,7 @@ index ede64a0afbcdc41e60c3f2f5917c89f09b888433..e66e8813a4e0bb5c176c2be85c5902e3
              int power = this.ownSignal(state, level, pos);
              if (power == 0) {
                  return Redstone.SIGNAL_MIN;
-@@ -463,7 +490,7 @@ public class RedstoneWireBlock extends Block {
+@@ -463,7 +499,7 @@ public class RedstoneWireBlock extends Block {
  
      @Override
      protected boolean isSignalSource(final BlockState state) {
