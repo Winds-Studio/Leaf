@@ -12,7 +12,7 @@ Co-authored-by: MrlingXD <90316914+wling-art@users.noreply.github.com>
 Commit: a274e6617255a93d567efdf00762e492aa2df535
 
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
-index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..6b5d8248b27a7539d9b630eef66c4d0adad2c1a4 100644
+index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..d3df04e55b3f6f4793f5ef880f820a387417a49a 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
 @@ -87,6 +87,7 @@ public final class ChunkHolderManager {
@@ -47,7 +47,7 @@ index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..6b5d8248b27a7539d9b630eef66c4d0a
 -            final ArrayDeque<NewChunkHolder> pendingFullLoadUpdate = this.pendingFullLoadUpdate;
 +            // Leaf start - SparklyPaper - parallel world ticking
 +            // A later ticket purge must process its own downgrades without publishing mid-tick loads.
-+            final boolean defer = TickThread.isServerLevelTickThread() && this.world.getChunkSource().mainThreadProcessor.pwt$deferFullUpdates();
++            final boolean defer = this.taskScheduler.pwt$deferFullUpdates();
 +            if (defer && this.pwt$midTickFullUpdates == null) {
 +                this.pwt$midTickFullUpdates = new ArrayDeque<>();
 +            }
@@ -94,7 +94,7 @@ index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..6b5d8248b27a7539d9b630eef66c4d0a
          }
  
 -        if (isTickThread) {
-+        if (isTickThread && (!TickThread.isServerLevelTickThread() || !this.world.getChunkSource().mainThreadProcessor.pwt$deferFullUpdates())) { // Leaf - SparklyPaper - parallel world ticking
++        if (isTickThread && !this.taskScheduler.pwt$deferFullUpdates()) { // Leaf - SparklyPaper - parallel world ticking
              ret |= this.processPendingFullUpdate();
          }
  
@@ -134,7 +134,7 @@ index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..6b5d8248b27a7539d9b630eef66c4d0a
 +    }
 +
 +    public <T> void pwt$acceptChunkCallback(final java.util.function.Consumer<? super T> callback, final T result) {
-+        if (!(callback instanceof ServerLevel.PwtChunkCallback<?>) || !org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
++        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled || !(callback instanceof ServerLevel.PwtChunkCallback<?>)) {
 +            callback.accept(result);
 +            return;
 +        }
@@ -199,7 +199,7 @@ index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..6b5d8248b27a7539d9b630eef66c4d0a
      }
  
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
-index 130fc0ea8326ab406910b5429acd99ea91708db2..9cd409cff456b48b0d52cf248ca744d7c5ccf0ba 100644
+index 130fc0ea8326ab406910b5429acd99ea91708db2..026b2493fe23c03cec280fefaa126a8ac1bf2ac6 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
 @@ -115,6 +115,7 @@ public final class ChunkTaskScheduler {
@@ -210,12 +210,21 @@ index 130fc0ea8326ab406910b5429acd99ea91708db2..9cd409cff456b48b0d52cf248ca744d7
  
      public final ChunkHolderManager chunkHolderManager;
  
-@@ -326,6 +327,13 @@ public final class ChunkTaskScheduler {
+@@ -324,8 +325,22 @@ public final class ChunkTaskScheduler {
+         ((ChunkSystemMinecraftServer)this.world.getServer()).moonrise$setChunkSystemCrash(new RuntimeException("Chunk system crash propagated from unrecoverableChunkSystemFailure", reportedException));
+     }
  
++    // Leaf start - SparklyPaper - parallel world ticking
++    boolean pwt$deferFullUpdates() {
++        return org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
++            && TickThread.isServerLevelTickThread() && this.world.getChunkSource().mainThreadProcessor.pwt$deferFullUpdates();
++    }
++    // Leaf end - SparklyPaper - parallel world ticking
++
      public boolean executeMainThreadTask() {
          TickThread.ensureTickThread("Cannot execute main thread task off-main");
 +        // Leaf start - SparklyPaper - parallel world ticking
-+        if (TickThread.isServerLevelTickThread() && this.world.getChunkSource().mainThreadProcessor.pwt$deferFullUpdates()) {
++        if (this.pwt$deferFullUpdates()) {
 +            // The default queue ignores stream IDs for ordering. Leave fresh conversions queued until decoration can run.
 +            final PrioritisedExecutor.PrioritisedTask task = this.mainThreadExecutor.peekFirst();
 +            return task != null && task.getStream() != PWT_NEW_CHUNK && task.execute();
@@ -224,14 +233,15 @@ index 130fc0ea8326ab406910b5429acd99ea91708db2..9cd409cff456b48b0d52cf248ca744d7
          return this.mainThreadExecutor.executeTask();
      }
  
-@@ -352,6 +360,25 @@ public final class ChunkTaskScheduler {
+@@ -352,6 +367,26 @@ public final class ChunkTaskScheduler {
          this.chunkHolderManager.lowerPriority(x, z, priority);
      }
  
 +    // Leaf start - SparklyPaper - parallel world ticking
 +    private void pwt$completeChunk(final Consumer<? super LevelChunk> onComplete, final LevelChunk chunk, final long chunkKey,
 +                                   final int minLevel, final Long chunkReference) {
-+        if (onComplete instanceof ServerLevel.PwtChunkCallback<?> callback && TickThread.isServerLevelTickThread() && !callback.pwt$canCompleteInline()) {
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
++            && onComplete instanceof ServerLevel.PwtChunkCallback<?> callback && TickThread.isServerLevelTickThread() && !callback.pwt$canCompleteInline()) {
 +            this.world.pwt$deferChunkCompletion(deliver -> this.pwt$completeChunk(deliver ? onComplete : null, chunk, chunkKey, minLevel, chunkReference));
 +            return;
 +        }
@@ -250,7 +260,7 @@ index 130fc0ea8326ab406910b5429acd99ea91708db2..9cd409cff456b48b0d52cf248ca744d7
      public void scheduleTickingState(final int chunkX, final int chunkZ, final FullChunkStatus toStatus,
                                       final boolean addTicket, final Priority priority,
                                       final Consumer<LevelChunk> onComplete) {
-@@ -384,17 +411,7 @@ public final class ChunkTaskScheduler {
+@@ -384,17 +419,7 @@ public final class ChunkTaskScheduler {
              this.chunkHolderManager.processTicketUpdates();
          }
  
@@ -269,7 +279,7 @@ index 130fc0ea8326ab406910b5429acd99ea91708db2..9cd409cff456b48b0d52cf248ca744d7
  
          final boolean scheduled;
          final LevelChunk chunk;
-@@ -455,19 +472,13 @@ public final class ChunkTaskScheduler {
+@@ -455,19 +480,13 @@ public final class ChunkTaskScheduler {
              return;
          }
          this.scheduleChunkLoad(chunkX, chunkZ, ChunkStatus.EMPTY, addTicket, priority, (final ChunkAccess chunk) -> {
@@ -295,6 +305,14 @@ index 130fc0ea8326ab406910b5429acd99ea91708db2..9cd409cff456b48b0d52cf248ca744d7
          });
      }
  
+@@ -535,6 +554,7 @@ public final class ChunkTaskScheduler {
+             );
+         }
+ 
++        this.world.getChunkSource().pwt$checkSyncLoad(chunkX, chunkZ); // Leaf - SparklyPaper - parallel world ticking
+         final Long ticketId = getNextNonFullLoadId();
+         final int ticketLevel = getTicketLevel(status);
+         this.chunkHolderManager.addTicketAtLevel(NON_FULL_CHUNK_LOAD, chunkX, chunkZ, ticketLevel, ticketId);
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkFullTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkFullTask.java
 index f41b3247df8c3e088f253d40a333fac73cfd54e3..d98248f5b5efd72ac8b20df3ec5bde87b86225cb 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkFullTask.java
@@ -656,10 +674,40 @@ index a67a31e67227c596db6df4f174ab23f45f0c327f..876746e3ed3a4829338ce9676bf79f25
  
          // Gale start - Pufferfish - SIMD support
 diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
-index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..03765f91b791a50cdfdffb594ae5b6d45eac142e 100644
+index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..3edb43de4025a4784efc48673cfe36a2d573b55d 100644
 --- a/net/minecraft/server/level/ServerChunkCache.java
 +++ b/net/minecraft/server/level/ServerChunkCache.java
-@@ -122,6 +122,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+@@ -106,7 +106,29 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         this.chunkHoldersToBroadcast.remove(chunkHolder.vanillaChunkHolder);
+     }
+ 
++    // Leaf start - SparklyPaper - parallel world ticking
++    public static final class CrossWorldChunkLoadException extends IllegalStateException {
++        private CrossWorldChunkLoadException(final ServerLevel level, final int x, final int z) {
++            super("Cannot synchronously load chunk (" + x + ", " + z + ") in " + level.dimension() + " from another world tick thread");
++        }
++    }
++
++    public boolean pwt$isForeignWorldThread() {
++        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) return false;
++        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++        return thread != null && thread.currentTickingServerLevel != this.level;
++    }
++
++    public void pwt$checkSyncLoad(final int chunkX, final int chunkZ) {
++        // The caller can hold the only permit needed to service the target world's queue.
++        if (this.pwt$isForeignWorldThread()) {
++            throw new CrossWorldChunkLoadException(this.level, chunkX, chunkZ);
++        }
++    }
++    // Leaf end - SparklyPaper - parallel world ticking
++
+     private ChunkAccess syncLoad(final int chunkX, final int chunkZ, final ChunkStatus toStatus) {
++        this.pwt$checkSyncLoad(chunkX, chunkZ); // Leaf - SparklyPaper - parallel world ticking
+         final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler chunkTaskScheduler = ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getChunkTaskScheduler();
+         final CompletableFuture<ChunkAccess> completable = new CompletableFuture<>();
+         chunkTaskScheduler.scheduleChunkLoad(
+@@ -122,6 +144,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
          }
  
          if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, chunkX, chunkZ)) {
@@ -667,7 +715,7 @@ index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..03765f91b791a50cdfdffb594ae5b6d4
              ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.pushChunkWait(this.level, chunkX, chunkZ);
              this.mainThreadProcessor.managedBlock(completable::isDone);
              ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.popChunkWait();
-@@ -359,6 +360,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+@@ -359,6 +382,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
                                                                        final boolean create) {
          if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, chunkX, chunkZ)) {
              final CompletableFuture<ChunkResult<ChunkAccess>> ret = this.getChunkFutureInternal(chunkX, chunkZ, toStatus, create, true);
@@ -675,7 +723,7 @@ index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..03765f91b791a50cdfdffb594ae5b6d4
              this.mainThreadProcessor.managedBlock(ret::isDone);
              return ret;
          } else {
-@@ -900,6 +902,26 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+@@ -900,6 +924,26 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
              super.doRunTask(task);
          }
  
@@ -921,14 +969,14 @@ index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..0757553b2603a945f3652e5fffc32238
          // Paper end - Inventory close reason
          this.connection.send(new ClientboundContainerClosePacket(this.containerMenu.containerId));
 diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
-index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..ecd7d2ce7719975e65091ef39897fc75d6bafd20 100644
+index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..a6c08b9cf9fb271bc2f62a03f205640ff2f29ecd 100644
 --- a/net/minecraft/server/players/PlayerList.java
 +++ b/net/minecraft/server/players/PlayerList.java
 @@ -117,6 +117,7 @@ public abstract class PlayerList {
      private final MinecraftServer server;
      private final List<ServerPlayer> players = new java.util.concurrent.CopyOnWriteArrayList(); // CraftBukkit - ArrayList -> CopyOnWriteArrayList: Iterator safety
      private final Map<UUID, ServerPlayer> playersByUUID = Maps.newHashMap();
-+    private final Set<ServerPlayer> pwt$respawning = Sets.newIdentityHashSet(); // Leaf - SparklyPaper - parallel world ticking
++    private @Nullable Set<ServerPlayer> pwt$respawning; // Leaf - SparklyPaper - parallel world ticking
      private final ServerPlayer[][] sendAllPlayerInfoBuckets = new ServerPlayer[SEND_PLAYER_INFO_INTERVAL][]; // Gale - Purpur - spread out sending all player info
      private final Map<NameAndId, PermissionLevel> playerPermissions = Maps.newHashMap();
      private final UserBanList bans;
@@ -940,7 +988,7 @@ index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..ecd7d2ce7719975e65091ef39897fc75
          player.isRealPlayer = true; // Paper
          player.loginTime = System.currentTimeMillis(); // Paper - Replace OfflinePlayer#getLastPlayed
          NameAndId gameProfile = player.nameAndId();
-@@ -618,10 +620,37 @@ public abstract class PlayerList {
+@@ -618,10 +620,38 @@ public abstract class PlayerList {
  
      // Paper start - respawn event
      public ServerPlayer respawn(final ServerPlayer serverPlayer, final boolean keepAllPlayerData, final Entity.RemovalReason removalReason, final org.bukkit.event.player.PlayerRespawnEvent.RespawnReason respawnReason) {
@@ -952,6 +1000,7 @@ index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..ecd7d2ce7719975e65091ef39897fc75
 +        if (Thread.currentThread() != this.server.getRunningThread()) {
 +            throw new IllegalStateException("Cannot respawn a player synchronously off the main server thread");
 +        }
++        if (this.pwt$respawning == null) this.pwt$respawning = Sets.newIdentityHashSet();
 +        if (!this.pwt$canRespawn(serverPlayer) || !this.pwt$respawning.add(serverPlayer)) {
 +            return serverPlayer;
 +        }
@@ -978,7 +1027,7 @@ index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..ecd7d2ce7719975e65091ef39897fc75
          TeleportTransition respawnInfo = result.transition();
          Level fromLevel = serverPlayer.level();
          // Paper end - respawn event
-@@ -631,6 +660,7 @@ public abstract class PlayerList {
+@@ -631,6 +661,7 @@ public abstract class PlayerList {
          serverPlayer.level().removePlayerImmediately(serverPlayer, removalReason);
          ServerLevel level = respawnInfo.newLevel();
          ServerPlayer player = serverPlayer; // Paper - TODO - recreate instance
@@ -1395,10 +1444,10 @@ index fefb4e7a3bf922be16cf7fb6b70c0689867dd963..ea2023b9f4511d47968521a9b6686f3d
                  return value;
              })
 diff --git a/net/minecraft/world/level/block/RedstoneWireBlock.java b/net/minecraft/world/level/block/RedstoneWireBlock.java
-index ede64a0afbcdc41e60c3f2f5917c89f09b888433..5439b3867256ae625297d556a080ab296cd9bfb8 100644
+index ede64a0afbcdc41e60c3f2f5917c89f09b888433..53fb8c3a4e741a266a7c560c8ad21c347a0e2420 100644
 --- a/net/minecraft/world/level/block/RedstoneWireBlock.java
 +++ b/net/minecraft/world/level/block/RedstoneWireBlock.java
-@@ -65,6 +65,18 @@ public class RedstoneWireBlock extends Block {
+@@ -65,6 +65,16 @@ public class RedstoneWireBlock extends Block {
      private final RedstoneWireEvaluator evaluator = new DefaultRedstoneWireEvaluator(this);
      public boolean shouldSignal = true;
  
@@ -1406,18 +1455,16 @@ index ede64a0afbcdc41e60c3f2f5917c89f09b888433..5439b3867256ae625297d556a080ab29
 +    private final ThreadLocal<Boolean> shouldSignalTL = ThreadLocal.withInitial(() -> true);
 +
 +    private boolean currentShouldSignal() {
++        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) return this.shouldSignal;
 +        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
-+        if (thread != null) {
-+            return thread.redstoneShouldSignal;
-+        }
-+        return org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? this.shouldSignalTL.get() : this.shouldSignal;
++        return thread == null ? this.shouldSignalTL.get() : thread.redstoneShouldSignal;
 +    }
 +    // Leaf end - SparklyPaper - parallel world ticking
 +
      public RedstoneWireBlock(final BlockBehaviour.Properties properties) {
          super(properties);
          this.registerDefaultState(
-@@ -280,6 +292,7 @@ public class RedstoneWireBlock extends Block {
+@@ -280,6 +290,7 @@ public class RedstoneWireBlock extends Block {
              if (orientation != null) {
                  source = pos.relative(orientation.getFront().getOpposite());
              }
@@ -1425,11 +1472,24 @@ index ede64a0afbcdc41e60c3f2f5917c89f09b888433..5439b3867256ae625297d556a080ab29
              turbo.updateSurroundingRedstone(worldIn, pos, state, source);
              return;
          }
-@@ -327,10 +340,33 @@ public class RedstoneWireBlock extends Block {
+@@ -327,10 +338,34 @@ public class RedstoneWireBlock extends Block {
      }
  
      public int getBlockSignal(final Level level, final BlockPos pos) {
+-        this.shouldSignal = false;
+-        int blockSignal = level.getBestNeighborSignal(pos);
+-        this.shouldSignal = true;
+-        return blockSignal;
 +        // Leaf start - SparklyPaper - parallel world ticking
++        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
++            final boolean previous = this.shouldSignal;
++            this.shouldSignal = false;
++            try {
++                return level.getBestNeighborSignal(pos);
++            } finally {
++                this.shouldSignal = previous;
++            }
++        }
 +        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
 +        if (thread != null) {
 +            final boolean previous = thread.redstoneShouldSignal;
@@ -1439,30 +1499,19 @@ index ede64a0afbcdc41e60c3f2f5917c89f09b888433..5439b3867256ae625297d556a080ab29
 +            } finally {
 +                thread.redstoneShouldSignal = previous;
 +            }
-+        } else if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
-+            final boolean previous = this.shouldSignalTL.get();
-+            this.shouldSignalTL.set(false);
-+            try {
-+                return level.getBestNeighborSignal(pos);
-+            } finally {
-+                this.shouldSignalTL.set(previous);
-+            }
 +        }
-+        final boolean previous = this.shouldSignal;
-         this.shouldSignal = false;
--        int blockSignal = level.getBestNeighborSignal(pos);
--        this.shouldSignal = true;
--        return blockSignal;
++        final boolean previous = this.shouldSignalTL.get();
++        this.shouldSignalTL.set(false);
 +        try {
 +            return level.getBestNeighborSignal(pos);
 +        } finally {
-+            this.shouldSignal = previous;
++            this.shouldSignalTL.set(previous);
 +        }
 +        // Leaf end - SparklyPaper - parallel world ticking
      }
  
      private void checkCornerChangeAt(final Level level, final BlockPos pos) {
-@@ -423,12 +459,12 @@ public class RedstoneWireBlock extends Block {
+@@ -423,12 +458,12 @@ public class RedstoneWireBlock extends Block {
  
      @Override
      protected int getDirectSignal(final BlockState state, final BlockGetter level, final BlockPos pos, final Direction direction) {
@@ -1477,7 +1526,7 @@ index ede64a0afbcdc41e60c3f2f5917c89f09b888433..5439b3867256ae625297d556a080ab29
              int power = this.ownSignal(state, level, pos);
              if (power == 0) {
                  return Redstone.SIGNAL_MIN;
-@@ -463,7 +499,7 @@ public class RedstoneWireBlock extends Block {
+@@ -463,7 +498,7 @@ public class RedstoneWireBlock extends Block {
  
      @Override
      protected boolean isSignalSource(final BlockState state) {

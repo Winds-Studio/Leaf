@@ -12,7 +12,7 @@ Co-authored-by: MrlingXD <90316914+wling-art@users.noreply.github.com>
 Commit: a274e6617255a93d567efdf00762e492aa2df535
 
 diff --git a/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java b/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
-index 69cdd304d255d52c9b7dc9b6a33ffdb630b79abe..74b6f81a8300d3c82967bf2a7317db743ddb0fb1 100644
+index 69cdd304d255d52c9b7dc9b6a33ffdb630b79abe..961dcb85d2a3b7635750a45a266ad6db7299ce3c 100644
 --- a/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
 +++ b/src/main/java/ca/spottedleaf/moonrise/common/util/TickThread.java
 @@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger;
@@ -153,7 +153,7 @@ index 69cdd304d255d52c9b7dc9b6a33ffdb630b79abe..74b6f81a8300d3c82967bf2a7317db74
      public final int id; /* We don't override getId as the spec requires that it be unique (with respect to all other threads) */
  
      private static final AtomicInteger ID_GENERATOR = new AtomicInteger();
-@@ -127,46 +171,80 @@ public class TickThread extends Thread {
+@@ -127,46 +171,81 @@ public class TickThread extends Thread {
      }
  
      public static boolean isTickThreadFor(final Level world, final BlockPos pos) {
@@ -224,6 +224,7 @@ index 69cdd304d255d52c9b7dc9b6a33ffdb630b79abe..74b6f81a8300d3c82967bf2a7317db74
 +        public net.minecraft.server.level.ServerLevel currentTickingServerLevel;
 +        // Leaf start - SparklyPaper - parallel world ticking - per world hopper flags
 +        public boolean ignoreBlockEntityUpdates;
++        public net.minecraft.world.@org.jspecify.annotations.Nullable Container hopperUpdateTarget;
 +        public boolean skipHopperEvents;
 +        public boolean skipPullModeEventFire;
 +        public boolean skipPushModeEventFire;
@@ -265,16 +266,23 @@ index 911dac04c9fb0f3d65d2fc120e54a1769b289467..9be33f2232d37755ca7cf870d627e45c
          if (!event.callEvent()) {
              return false;
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
-index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..1961f19cbc9cf3d40779210107fb19a82916b4e9 100644
+index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..c25a77037a3010354b1847a9e6552f2a558b5cfd 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
-@@ -406,6 +406,17 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -180,6 +180,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+     private final BlockMetadataStore blockMetadata = new BlockMetadataStore(this);
+     private final Object2IntOpenHashMap<SpawnCategory> spawnCategoryLimit = new Object2IntOpenHashMap<>();
+     private final ServerLevel world;
++    boolean unloading; // Leaf - guard recursive unload from world callbacks
+     private final NamespacedKey key;
+     private final Environment environment;
+     private WorldBorder worldBorder;
+@@ -406,6 +407,16 @@ public class CraftWorld extends CraftRegionAccessor implements World {
  
      @Override
      public boolean isChunkGenerated(int x, int z) {
 +        // Leaf start - SparklyPaper - parallel world ticking
-+        if (ca.spottedleaf.moonrise.common.util.TickThread.isServerLevelTickThread()
-+            && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.world, x, z)) {
++        if (this.world.getChunkSource().pwt$isForeignWorldThread()) {
 +            // A foreign world may be waiting for this thread's permit, so never pump its task queue.
 +            return switch (this.getChunkGenerationState(x, z)) {
 +                case GENERATED -> true;
@@ -324,7 +332,23 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..1961f19cbc9cf3d40779210107fb19a8
          warnUnsafeChunk("loading a faraway chunk", x, z); // Paper
          ChunkAccess chunk = this.world.getChunkSource().getChunk(x, z, generate || isChunkGenerated(x, z) ? ChunkStatus.FULL : ChunkStatus.EMPTY, true); // Paper
  
-@@ -757,6 +781,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -582,7 +606,14 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+         Preconditions.checkArgument(plugin != null, "null plugin");
+         Preconditions.checkArgument(plugin.isEnabled(), "plugin is not enabled");
+ 
+-        final DistanceManager distanceManager = this.world.getChunkSource().chunkMap.getDistanceManager();
++        // Leaf start - SparklyPaper - parallel world ticking
++        final ServerChunkCache chunks = this.world.getChunkSource();
++        if (chunks.pwt$isForeignWorldThread()) {
++            if (this.getPluginChunkTickets(x, z).contains(plugin)) return false;
++            chunks.pwt$checkSyncLoad(x, z);
++        }
++        // Leaf end - SparklyPaper - parallel world ticking
++        final DistanceManager distanceManager = chunks.chunkMap.getDistanceManager();
+         if (distanceManager.ticketStorage.addPluginRegionTicket(new ChunkPos(x, z), plugin)) {
+             this.getChunkAt(x, z); // ensure it's loaded
+             return true;
+@@ -757,6 +788,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
  
      @Override
      public boolean generateTree(Location loc, TreeType type, BlockChangeDelegate delegate) {
@@ -332,7 +356,7 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..1961f19cbc9cf3d40779210107fb19a8
          this.world.captureTreeGeneration = true;
          this.world.captureBlockStates = true;
          List<org.bukkit.craftbukkit.block.CraftBlockState> capturedBlockStates;
-@@ -901,6 +926,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -901,6 +933,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
  
      private boolean createExplosion(double x, double y, double z, float power, boolean setFire, boolean breakBlocks, Entity source, Consumer<net.minecraft.world.level.ServerExplosion> configurator) {
          // Paper end - expand explosion API
@@ -340,7 +364,7 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..1961f19cbc9cf3d40779210107fb19a8
          net.minecraft.world.level.Level.ExplosionInteraction explosionType;
          if (!breakBlocks) {
              explosionType = net.minecraft.world.level.Level.ExplosionInteraction.NONE; // Don't break blocks
-@@ -959,6 +985,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -959,6 +992,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
  
      @Override
      public int getHighestBlockYAt(int x, int z, org.bukkit.HeightMap heightMap) {
@@ -348,7 +372,7 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..1961f19cbc9cf3d40779210107fb19a8
          warnUnsafeChunk("getting a faraway chunk", x >> 4, z >> 4); // Paper
          // Transient load for this tick
          return this.world.getChunk(x >> 4, z >> 4).getHeight(CraftHeightMap.toNMS(heightMap), x, z);
-@@ -974,6 +1001,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -974,6 +1008,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
      @Override
      public void setBiome(int x, int y, int z, Holder<net.minecraft.world.level.biome.Biome> biome) {
          BlockPos pos = new BlockPos(x, 0, z);
@@ -356,7 +380,7 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..1961f19cbc9cf3d40779210107fb19a8
          if (this.world.hasChunkAt(pos)) {
              net.minecraft.world.level.chunk.LevelChunk chunk = this.world.getChunkAt(pos);
  
-@@ -1919,6 +1947,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -1919,6 +1954,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
  
      @Override
      public void sendGameEvent(Entity sourceEntity, org.bukkit.GameEvent gameEvent, Vector position) {
@@ -364,7 +388,7 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..1961f19cbc9cf3d40779210107fb19a8
          getHandle().gameEvent(sourceEntity != null ? ((CraftEntity) sourceEntity).getHandle(): null, net.minecraft.core.registries.BuiltInRegistries.GAME_EVENT.get(org.bukkit.craftbukkit.util.CraftNamespacedKey.toMinecraft(gameEvent.getKey())).orElseThrow(), org.bukkit.craftbukkit.util.CraftVector.toBlockPos(position));
      }
      // Paper end
-@@ -2099,18 +2128,89 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -2099,18 +2135,95 @@ public class CraftWorld extends CraftRegionAccessor implements World {
      }
      // Spigot end
      // Paper start
@@ -372,14 +396,20 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..1961f19cbc9cf3d40779210107fb19a8
 +    private static class ChunkLoadFuture<T> extends CompletableFuture<T> {
 +        private void checkWait() {
 +            // The server thread delivers pending completions only after the world ticks have returned.
-+            if (!this.isDone() && ca.spottedleaf.moonrise.common.util.TickThread.isServerLevelTickThread()) {
++            if (this.isDone()) return;
++            if (ca.spottedleaf.moonrise.common.util.TickThread.isServerLevelTickThread()) {
 +                throw new IllegalStateException("Cannot wait for an incomplete chunk load from a world tick thread");
++            }
++            final var server = net.minecraft.server.MinecraftServer.getServer();
++            if (Thread.currentThread() == server.getRunningThread() && server.pwt$deliveringChunkCallbacks) {
++                throw new IllegalStateException("Cannot wait for an incomplete chunk load while delivering chunk callbacks");
 +            }
 +        }
 +
 +        @Override
 +        public <U> CompletableFuture<U> newIncompleteFuture() {
-+            return new ChunkLoadFuture<>();
++            // A stage attached after delivery no longer depends on the server's callback queue.
++            return this.isDone() ? super.newIncompleteFuture() : new ChunkLoadFuture<>();
 +        }
 +
 +        @Override
@@ -458,7 +488,7 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..1961f19cbc9cf3d40779210107fb19a8
  
      @Override
      public void getChunksAtAsync(int minX, int minZ, int maxX, int maxZ, boolean urgent, Runnable cb) {
-@@ -2119,7 +2219,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -2119,7 +2232,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
          this.getHandle().loadChunks(
              minX, minZ, maxX, maxZ,
              urgent ? ca.spottedleaf.concurrentutil.util.Priority.HIGHER : ca.spottedleaf.concurrentutil.util.Priority.NORMAL,

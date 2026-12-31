@@ -19,7 +19,6 @@ public class SparklyPaperParallelWorldTicking implements ConfigModule {
     @ConfigInfo(name = "enabled")
     public static boolean enabled = false;
 
-    @Experimental
     @ConfigInfo(name = "folia-scheduler", comments = {
         "Run region and entity tasks of plugins declaring folia-supported: true on their world threads. Requires parallel world ticking.",
         "让声明 folia-supported: true 的插件在对应世界线程执行区域和实体任务。需要启用并行世界处理。"

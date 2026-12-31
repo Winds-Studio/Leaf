@@ -49,27 +49,57 @@ index d3b3a8baca013909fa9c6204d964d7d7efeb2719..ea60925b6d4c78571d00b0377c61ddc2
          return this.hasOpenClassloader;
      }
 diff --git a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
-index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..3cb4b9ee4dd8a870a681a753babbeb2089426512 100644
+index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..f9240756599b3db9204b00e0a1c7c5122c5930c2 100644
 --- a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
 +++ b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
-@@ -40,7 +40,7 @@ public final class EntityScheduler {
+@@ -40,7 +40,15 @@ public final class EntityScheduler {
       */
      public final CraftEntity entity;
  
 -    private static final record ScheduledTask(Consumer<? extends Entity> run, Consumer<? extends Entity> retired) {}
-+    private static final record ScheduledTask(Consumer<? extends Entity> run, Consumer<? extends Entity> retired, boolean worldTask) {} // Leaf - PWT Folia schedulers
++    // Leaf start - PWT Folia schedulers
++    private record ScheduledTask(Consumer<? extends Entity> run, Consumer<? extends Entity> retired, boolean worldTask) {
++        void retire(final Entity entity) {
++            if (this.retired != null) {
++                ((Consumer<Entity>)this.retired).accept(entity);
++            }
++        }
++    }
++    // Leaf end - PWT Folia schedulers
  
      private long tickCount = 0L;
      private static final long RETIRED_TICK_COUNT = -1L;
-@@ -143,6 +143,7 @@ public final class EntityScheduler {
-                 retireTask.accept(thisEntity);
+@@ -123,26 +131,15 @@ public final class EntityScheduler {
+ 
+         // correctly handle and order retiring while running executeTick
+         for (int i = 0, len = this.currentlyExecuting.size(); i < len; ++i) {
+-            final ScheduledTask task = this.currentlyExecuting.pollFirst();
+-            final Consumer<Entity> retireTask = (Consumer<Entity>)task.retired;
+-            if (retireTask == null) {
+-                continue;
+-            }
+-
+-            retireTask.accept(thisEntity);
++            this.currentlyExecuting.pollFirst().retire(thisEntity);
+         }
+ 
+         for (final List<ScheduledTask> tasks : this.oneTimeDelayed.values()) {
+             for (int i = 0, len = tasks.size(); i < len; ++i) {
+-                final ScheduledTask task = tasks.get(i);
+-                final Consumer<Entity> retireTask = (Consumer<Entity>)task.retired;
+-                if (retireTask == null) {
+-                    continue;
+-                }
+-
+-                retireTask.accept(thisEntity);
++                tasks.get(i).retire(thisEntity);
              }
          }
 +        this.oneTimeDelayed.clear(); // Leaf - release delayed callbacks when a world is unloaded
      }
  
      /**
-@@ -199,9 +200,16 @@ public final class EntityScheduler {
+@@ -199,9 +196,16 @@ public final class EntityScheduler {
       *         since the scheduler has been retired.
       */
      public boolean schedule(final Consumer<? extends Entity> run, final Consumer<? extends Entity> retired, final long delay) {
@@ -87,21 +117,26 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..3cb4b9ee4dd8a870a681a753babbeb20
          synchronized (this.stateLock) {
              if (this.tickCount == RETIRED_TICK_COUNT) {
                  return false;
-@@ -263,6 +271,13 @@ public final class EntityScheduler {
+@@ -263,6 +267,18 @@ public final class EntityScheduler {
              final ScheduledTask task = this.currentlyExecuting.pollFirst();
  
              if (this.tickCount != RETIRED_TICK_COUNT) {
 +                // Leaf start - PWT Folia schedulers
 +                if (task.worldTask) {
-+                    // Keep due tasks visible to retire() until their owner actually runs them.
-+                    this.currentlyExecuting.addLast(task);
++                    // End credits remove the player temporarily without retiring the scheduler.
++                    final Entity handle = this.entity.getHandleRaw();
++                    if (handle.isRemoved()) {
++                        task.retire(handle);
++                    } else {
++                        this.currentlyExecuting.addLast(task);
++                    }
 +                    continue;
 +                }
 +                // Leaf end - PWT Folia schedulers
                  ((Consumer<Entity>)task.run).accept(thisEntity);
              } else {
                  // retired synchronously
-@@ -272,6 +287,23 @@ public final class EntityScheduler {
+@@ -272,6 +288,27 @@ public final class EntityScheduler {
          }
      }
  
@@ -113,11 +148,15 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..3cb4b9ee4dd8a870a681a753babbeb20
 +    public void runWorldTasks(final net.minecraft.server.level.ServerLevel owner) {
 +        while (!this.currentlyExecuting.isEmpty() && !this.isRetired()) {
 +            final Entity handle = this.entity.getHandleRaw();
-+            if (!this.currentlyExecuting.getFirst().worldTask || handle.level() != owner || handle.isRemoved()) {
++            if (!this.currentlyExecuting.getFirst().worldTask || handle.level() != owner) {
 +                break;
 +            }
 +            final ScheduledTask task = this.currentlyExecuting.removeFirst();
-+            ((Consumer<Entity>)task.run).accept(handle);
++            if (handle.isRemoved()) {
++                task.retire(handle);
++            } else {
++                ((Consumer<Entity>)task.run).accept(handle);
++            }
 +        }
 +    }
 +    // Leaf end - PWT Folia schedulers
@@ -289,7 +328,7 @@ index 922d82af5289db65f562da82eb51c0a4eb7a3107..e33b5fbaf475a7cfdaca6fb07e67dfb6
                  return new ArrayList<>();
              }).add(task);
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
-index e77293a8fcd2fcc3df97a158b597d25db58d7d98..895c12ecba894a7cb081dda4d4878c52f23924df 100644
+index e77293a8fcd2fcc3df97a158b597d25db58d7d98..c88ded3edb3f37b932d6880935953c6fdd97fe67 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 @@ -368,6 +368,11 @@ public final class CraftServer implements Server {
@@ -304,7 +343,65 @@ index e77293a8fcd2fcc3df97a158b597d25db58d7d98..895c12ecba894a7cb081dda4d4878c52
          return ca.spottedleaf.moonrise.common.util.TickThread.isTickThread();
      }
      // Paper end - Folia reagion threading API
-@@ -1381,6 +1386,17 @@ public final class CraftServer implements Server {
+@@ -1340,9 +1345,22 @@ public final class CraftServer implements Server {
+             return false;
+         }
+ 
+-        ServerLevel handle = ((CraftWorld) world).getHandle();
++        // Leaf start - guard recursive unload from world callbacks
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && Thread.currentThread() != this.console.getRunningThread()) return false;
++        final CraftWorld craftWorld = (CraftWorld) world;
++        if (craftWorld.unloading) return false;
++        craftWorld.unloading = true;
++        try {
++            return this.unloadWorld0(craftWorld, save);
++        } finally {
++            craftWorld.unloading = false;
++        }
++    }
+ 
+-        if (this.console.getLevel(handle.dimension()) == null) {
++    private boolean unloadWorld0(CraftWorld world, boolean save) {
++        ServerLevel handle = world.getHandle();
++        // Leaf end - guard recursive unload from world callbacks
++        if (this.console.getLevel(handle.dimension()) != handle) {
+             return false;
+         }
+ 
+@@ -1357,21 +1375,27 @@ public final class CraftServer implements Server {
+         // Leaf start - SparklyPaper - parallel world ticking
+         // A completion in another world may unload this one before its turn.
+         if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
+-            && (Thread.currentThread() != this.console.getRunningThread() || !handle.pwt$prepareChunkUnload()
+-                || this.console.getLevel(handle.dimension()) != handle || !handle.players().isEmpty())) {
++            && (!handle.pwt$prepareChunkUnload() || this.console.getLevel(handle.dimension()) != handle || !handle.players().isEmpty())) {
+             return false;
+         }
+         // Leaf end - SparklyPaper - parallel world ticking
+         WorldUnloadEvent event = new WorldUnloadEvent(handle.getWorld());
+-        if (!event.callEvent()) {
++        // Listeners may replace the world or move a player into it.
++        if (!event.callEvent() || this.console.getLevel(handle.dimension()) != handle || !handle.players().isEmpty()) {
+             return false;
+         }
+ 
+-        try {
+-            if (save) {
++        if (save) {
++            try {
+                 handle.save(null, true, false); // Paper - Fix saving in unloadWorld
++            } catch (Exception ex) {
++                this.getLogger().log(Level.SEVERE, "Failed to save world " + world.getName(), ex);
++                return false;
+             }
++            if (this.console.getLevel(handle.dimension()) != handle || !handle.players().isEmpty()) return false;
++        }
+ 
++        try {
+             handle.getChunkSource().close(save);
+             io.papermc.paper.FeatureHooks.closeEntityManager(handle, save); // SPIGOT-6722: close entityManager // Paper - chunk system
+         } catch (Exception ex) {
+@@ -1381,6 +1405,18 @@ public final class CraftServer implements Server {
          this.worldsByUUID.remove(world.getUID()); // Gale - MultiPaper - CraftBukkit UUID to world map
          this.worlds.remove(world.getName().toLowerCase(Locale.ROOT));
          this.console.removeLevel(handle);
@@ -312,6 +409,7 @@ index e77293a8fcd2fcc3df97a158b597d25db58d7d98..895c12ecba894a7cb081dda4d4878c52
 +        if (handle.pwt$worldTasks != null) {
 +            // Closing the chunk system does not remove every entity or retire its scheduler.
 +            for (final net.minecraft.world.entity.Entity entity : io.papermc.paper.FeatureHooks.getAllEntities(handle)) {
++                if (entity instanceof net.minecraft.server.level.ServerPlayer) continue; // PlayerList retires players on disconnect
 +                final var wrapper = entity.getBukkitEntityRaw();
 +                if (wrapper != null && wrapper.getHandleRaw() == entity && entity.level() == handle && !wrapper.taskScheduler.isRetired()) {
 +                    wrapper.taskScheduler.retire();

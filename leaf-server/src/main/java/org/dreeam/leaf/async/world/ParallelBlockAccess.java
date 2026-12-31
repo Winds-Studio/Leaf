@@ -39,6 +39,9 @@ public final class ParallelBlockAccess {
     }
 
     public static void logReadFailure(final CraftBlock block, final String method, final Exception cause) {
+        if (cause instanceof net.minecraft.server.level.ServerChunkCache.CrossWorldChunkLoadException blocked) {
+            throw blocked;
+        }
         final String suffix = block.getLevel() instanceof ServerLevel ? "" : " (Not a ServerLevel)";
         Bukkit.getLogger().log(java.util.logging.Level.SEVERE, "PWT: Direct access failed for " + method + suffix, cause);
     }

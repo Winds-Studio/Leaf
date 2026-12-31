@@ -42,47 +42,148 @@ index 71a531436d078ae91dd454aff4abf1d74fd7d832..1255df8e2a831f8ea98c4c79678f1244
          }
          // CraftBukkit end
 diff --git a/net/minecraft/core/dispenser/OptionalDispenseItemBehavior.java b/net/minecraft/core/dispenser/OptionalDispenseItemBehavior.java
-index be66295d5dbbb8f1e80c9518f042824afe90ce29..1ff45c16bd133b449e39374de77d6b2ee6eeedf4 100644
+index be66295d5dbbb8f1e80c9518f042824afe90ce29..48abf20c1b8eacd2d8076534bff51fc8c1da676a 100644
 --- a/net/minecraft/core/dispenser/OptionalDispenseItemBehavior.java
 +++ b/net/minecraft/core/dispenser/OptionalDispenseItemBehavior.java
-@@ -3,15 +3,29 @@ package net.minecraft.core.dispenser;
+@@ -3,15 +3,43 @@ package net.minecraft.core.dispenser;
  import net.minecraft.world.level.block.LevelEvent;
  
  public abstract class OptionalDispenseItemBehavior extends DefaultDispenseItemBehavior {
--    private boolean success = true;
 +    // Leaf start - SparklyPaper - parallel world ticking
-+    private final ThreadLocal<Boolean> success = ThreadLocal.withInitial(() -> true);
+     private boolean success = true;
++    private final ThreadLocal<Boolean> parallelSuccess = ThreadLocal.withInitial(() -> true);
 +
 +    @Override
 +    final net.minecraft.world.item.ItemStack dispenseWithEffects(final BlockSource source, final net.minecraft.world.item.ItemStack dispensed) {
 +        // A dispense event can re-enter the same registered behavior on this thread.
-+        final boolean previous = this.success.get();
-+        this.success.set(true);
++        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
++            final boolean previous = this.success;
++            this.success = true;
++            try {
++                return super.dispenseWithEffects(source, dispensed);
++            } finally {
++                this.success = previous;
++            }
++        }
++        final boolean previous = this.parallelSuccess.get();
++        this.parallelSuccess.set(true);
 +        try {
 +            return super.dispenseWithEffects(source, dispensed);
 +        } finally {
-+            this.success.set(previous);
++            this.parallelSuccess.set(previous);
 +        }
 +    }
  
      public boolean isSuccess() {
 -        return this.success;
-+        return this.success.get();
++        return org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? this.parallelSuccess.get() : this.success;
      }
  
      public void setSuccess(final boolean success) {
 -        this.success = success;
-+        this.success.set(success);
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
++            this.parallelSuccess.set(success);
++        } else {
++            this.success = success;
++        }
      }
 +    // Leaf end - SparklyPaper - parallel world ticking
  
      @Override
      protected void playSound(final BlockSource source) {
+diff --git a/net/minecraft/world/level/block/entity/BlockEntity.java b/net/minecraft/world/level/block/entity/BlockEntity.java
+index 8266b05f14561a3a094df0808d2e527dc500560f..036b19e2d8dc6854ce7dfac3d94e163fa1b1fdbf 100644
+--- a/net/minecraft/world/level/block/entity/BlockEntity.java
++++ b/net/minecraft/world/level/block/entity/BlockEntity.java
+@@ -39,20 +39,15 @@ import org.jspecify.annotations.Nullable;
+ import org.slf4j.Logger;
+ 
+ public abstract class BlockEntity implements DebugValueSource, TypedInstance<BlockEntityType<?>>, net.caffeinemc.mods.lithium.common.block.entity.inventory_comparator_tracking.ComparatorTracker, net.caffeinemc.mods.lithium.common.block.entity.SetBlockStateHandlingBlockEntity, net.caffeinemc.mods.lithium.common.block.entity.SetChangedHandlingBlockEntity { // Leaves - Lithium Sleeping Block Entity
+-    static boolean ignoreBlockEntityUpdates; // Paper - Perf: Optimize Hoppers
+     // Leaf start - SparklyPaper - parallel world ticking - per world hopper flags
+-    static boolean shouldIgnoreBlockEntityUpdates() {
+-        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
+-        return thread != null ? thread.ignoreBlockEntityUpdates : ignoreBlockEntityUpdates;
+-    }
+-
+-    static void setIgnoreBlockEntityUpdates(final boolean value) {
+-        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
+-        if (thread != null) {
+-            thread.ignoreBlockEntityUpdates = value;
+-        } else {
+-            ignoreBlockEntityUpdates = value;
+-        }
++    static @Nullable Container hopperUpdateTarget;
++
++    private boolean shouldIgnoreBlockEntityUpdates() {
++        final var thread = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
++            ? ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread() : null;
++        if (thread != null && thread.ignoreBlockEntityUpdates) return true;
++        final Container target = thread == null ? hopperUpdateTarget : thread.hopperUpdateTarget;
++        return target == this || target instanceof net.minecraft.world.CompoundContainer pair && this instanceof Container container && pair.contains(container);
+     }
+     // Leaf end - SparklyPaper - parallel world ticking - per world hopper flags
+     // CraftBukkit start - data containers
 diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-index c173f26b06c62af43b2dd50b08eb89177463bb50..a113d84e3698604d6974802e32797ac0caa06c93 100644
+index c173f26b06c62af43b2dd50b08eb89177463bb50..9610ff4c47a026a59862659bab438751ab8817f2 100644
 --- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
 +++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-@@ -269,7 +269,6 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -234,42 +234,44 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     private static boolean skipPushModeEventFire;
+ 
+     // Leaf start - SparklyPaper - parallel world ticking - per world hopper flags
++    private static ca.spottedleaf.moonrise.common.util.TickThread.@Nullable ServerLevelTickThread hopperThread() {
++        return org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
++            ? ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread() : null;
++    }
++
+     private static boolean shouldSkipHopperEvents() {
+-        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++        final var thread = hopperThread();
+         return thread != null ? thread.skipHopperEvents : skipHopperEvents;
+     }
+ 
+     private static boolean shouldSkipPullModeEventFire() {
+-        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++        final var thread = hopperThread();
+         return thread != null ? thread.skipPullModeEventFire : skipPullModeEventFire;
+     }
+ 
+-    private static void setSkipPullModeEventFire(final boolean value) {
+-        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
+-        if (thread != null) {
+-            thread.skipPullModeEventFire = value;
+-        } else {
+-            skipPullModeEventFire = value;
+-        }
++    private static boolean setSkipPullModeEventFire(final boolean value) {
++        final var thread = hopperThread();
++        final boolean previous = thread == null ? skipPullModeEventFire : thread.skipPullModeEventFire;
++        if (thread == null) skipPullModeEventFire = value;
++        else thread.skipPullModeEventFire = value;
++        return previous;
+     }
+ 
+     private static boolean shouldSkipPushModeEventFire() {
+-        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++        final var thread = hopperThread();
+         return thread != null ? thread.skipPushModeEventFire : skipPushModeEventFire;
+     }
+ 
+-    private static void setSkipPushModeEventFire(final boolean value) {
+-        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
+-        if (thread != null) {
+-            thread.skipPushModeEventFire = value;
+-        } else {
+-            skipPushModeEventFire = value;
+-        }
++    private static boolean setSkipPushModeEventFire(final boolean value) {
++        final var thread = hopperThread();
++        final boolean previous = thread == null ? skipPushModeEventFire : thread.skipPushModeEventFire;
++        if (thread == null) skipPushModeEventFire = value;
++        else thread.skipPushModeEventFire = value;
++        return previous;
+     }
      // Leaf end - SparklyPaper - parallel world ticking - per world hopper flags
  
      private static boolean hopperPush(final Level level, final Container destination, final Direction direction, final HopperBlockEntity hopper) {
@@ -90,7 +191,7 @@ index c173f26b06c62af43b2dd50b08eb89177463bb50..a113d84e3698604d6974802e32797ac0
          final long disallowedSlots = callPrepareTransferEvent(level, hopper, destination, true); // Paper - Add PrepareHopperTransferEvent
          boolean foundItem = false;
          for (int i = 0; i < hopper.getContainerSize(); ++i) {
-@@ -361,9 +360,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -361,9 +363,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
                      origItemStack.setCount(originalItemCount - movedItemCount + remainingItemCount);
                  }
  
@@ -101,14 +202,13 @@ index c173f26b06c62af43b2dd50b08eb89177463bb50..a113d84e3698604d6974802e32797ac0
                  container.setChanged();
                  return true;
              }
-@@ -496,7 +493,15 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -496,7 +496,14 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
              return false;
          }
  
 -        return hopperPush(level, container, direction, self); // Paper - Perf: Optimize Hoppers
 +        // Leaf start - SparklyPaper - parallel world ticking
-+        final boolean previous = shouldSkipPushModeEventFire();
-+        setSkipPushModeEventFire(shouldSkipHopperEvents());
++        final boolean previous = setSkipPushModeEventFire(shouldSkipHopperEvents());
 +        try {
 +            return hopperPush(level, container, direction, self); // Paper - Perf: Optimize Hoppers
 +        } finally {
@@ -118,7 +218,7 @@ index c173f26b06c62af43b2dd50b08eb89177463bb50..a113d84e3698604d6974802e32797ac0
      }
  
      // Paper start - Add PrepareHopperTransferEvent
-@@ -580,26 +585,33 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -580,26 +587,32 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
          BlockState blockState = level.getBlockState(blockPos);
          Container container = org.dreeam.leaf.config.modules.opt.SleepingBlockEntity.enabled ? getExtractInventory(level, hopper, blockPos, blockState) : getSourceContainer(level, hopper, blockPos, blockState); // Leaves - Lithium Sleeping Block Entity
          if (container != null) {
@@ -131,8 +231,7 @@ index c173f26b06c62af43b2dd50b08eb89177463bb50..a113d84e3698604d6974802e32797ac0
 -                    return res;
 +            // Leaf start - SparklyPaper - parallel world ticking
 +            final Direction direction = Direction.DOWN;
-+            final boolean previous = shouldSkipPullModeEventFire();
-+            setSkipPullModeEventFire(shouldSkipHopperEvents());
++            final boolean previous = setSkipPullModeEventFire(shouldSkipHopperEvents());
 +            try {
 +                // Leaves start - Lithium Sleeping Block Entity
 +                if (org.dreeam.leaf.config.modules.opt.SleepingBlockEntity.enabled && shouldSkipPullModeEventFire()) { // Leaf - Leaves: Lithium Sleeping Block Entity
@@ -168,18 +267,22 @@ index c173f26b06c62af43b2dd50b08eb89177463bb50..a113d84e3698604d6974802e32797ac0
          } else {
              boolean isBlocked = hopper.isGridAligned()
                  && blockState.isCollisionShapeFullBlock(level, blockPos)
-@@ -681,6 +693,18 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -681,6 +694,22 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
              && !(from instanceof WorldlyContainer worldly && !worldly.canTakeItemThroughFace(slot, itemStack, direction));
      }
  
 +    // Leaf start - SparklyPaper - parallel world ticking
 +    private static void setItemWithoutUpdates(final Container container, final int slot, final ItemStack itemStack) {
-+        final boolean previous = shouldIgnoreBlockEntityUpdates();
-+        setIgnoreBlockEntityUpdates(true);
++        // Only this container gets a compensating setChanged(); events may write to unrelated inventories.
++        final var thread = hopperThread();
++        final Container previous = thread == null ? hopperUpdateTarget : thread.hopperUpdateTarget;
++        if (thread == null) hopperUpdateTarget = container;
++        else thread.hopperUpdateTarget = container;
 +        try {
 +            container.setItem(slot, itemStack);
 +        } finally {
-+            setIgnoreBlockEntityUpdates(previous);
++            if (thread == null) hopperUpdateTarget = previous;
++            else thread.hopperUpdateTarget = previous;
 +        }
 +    }
 +    // Leaf end - SparklyPaper - parallel world ticking
@@ -187,7 +290,7 @@ index c173f26b06c62af43b2dd50b08eb89177463bb50..a113d84e3698604d6974802e32797ac0
      private static ItemStack tryMoveInItem(
          final @Nullable Container from, final Container container, ItemStack itemStack, final int slot, final @Nullable Direction direction
      ) {
-@@ -696,9 +720,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+@@ -696,9 +725,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
                      itemStack = itemStack.split(container.getMaxStackSize());
                  }
                  // Spigot end
