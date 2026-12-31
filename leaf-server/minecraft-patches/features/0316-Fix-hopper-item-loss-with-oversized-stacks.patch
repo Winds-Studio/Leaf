@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dreeam <61569423+Dreeam-qwq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:55:01 -0500
+Subject: [PATCH] Fix hopper item loss with oversized stacks
+
+
+diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+index f74d60d32265969269328c5952bf129e036b2cc4..cf78e733f6077138720634a92a969bf25b7fe014 100644
+--- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+@@ -263,6 +263,27 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     }
+     // Leaf end - SparklyPaper - parallel world ticking - per world hopper flags
+ 
++    // Leaf start - Fix hopper item loss with oversized stacks
++    private static void restoreStack(final Container container, final int slot, final ItemStack stack) {
++        final int count = stack.getCount();
++        container.setItem(slot, stack);
++        if (stack.getCount() == count) {
++            return;
++        }
++        // setItem trims stacks that already exceed the container's or item's limit.
++        Container owner = container;
++        int ownerSlot = slot;
++        if (container instanceof net.minecraft.world.CompoundContainer compoundContainer) {
++            final int firstSize = compoundContainer.container1.getContainerSize();
++            owner = slot < firstSize ? compoundContainer.container1 : compoundContainer.container2;
++            ownerSlot = slot < firstSize ? slot : slot - firstSize;
++        }
++        stack.setCount(count);
++        owner.getContents().set(ownerSlot, stack);
++        owner.setChanged();
++    }
++    // Leaf end - Fix hopper item loss with oversized stacks
++
+     private static boolean hopperPush(final Level level, final Container destination, final Direction direction, final HopperBlockEntity hopper) {
+         setSkipPushModeEventFire(shouldSkipHopperEvents()); // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
+         final long disallowedSlots = callPrepareTransferEvent(level, hopper, destination, true); // Paper - Add PrepareHopperTransferEvent
+@@ -297,7 +318,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+                     if (!origItemStack.isEmpty()) {
+                         origItemStack.setCount(originalItemCount - movedItemCount + remainingItemCount);
+                     }
+-                    hopper.setItem(i, origItemStack);
++                    restoreStack(hopper, i, origItemStack); // Leaf - Fix hopper item loss with oversized stacks
+                     destination.setChanged();
+                     return true;
+                 }
+@@ -344,7 +365,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             }
+             origItemStack.setCount(originalItemCount);
+             if (originalItemCount == 1) {
+-                container.setItem(i, origItemStack);
++                restoreStack(container, i, origItemStack); // Leaf - Fix hopper item loss with oversized stacks
+             }
+         } else {
+             final ItemStack remainingItem = addItem(container, hopper, movedItem, null);
+@@ -357,7 +378,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+                 }
+ 
+                 setIgnoreBlockEntityUpdates(true); // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
+-                container.setItem(i, origItemStack);
++                restoreStack(container, i, origItemStack); // Leaf - Fix hopper item loss with oversized stacks
+                 setIgnoreBlockEntityUpdates(false); // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
+                 container.setChanged();
+                 return true;
+@@ -699,9 +720,9 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+             if (current.isEmpty()) {
+                 // Spigot start - SPIGOT-6693, SimpleContainer#setItem
+                 ItemStack leftover = ItemStack.EMPTY; // Paper - Make hoppers respect inventory max stack size
+-                if (!itemStack.isEmpty() && itemStack.getCount() > container.getMaxStackSize()) {
++                if (!itemStack.isEmpty() && itemStack.getCount() > container.getMaxStackSize(itemStack)) { // Leaf - Fix hopper item loss with oversized stacks
+                     leftover = itemStack; // Paper - Make hoppers respect inventory max stack size
+-                    itemStack = itemStack.split(container.getMaxStackSize());
++                    itemStack = itemStack.split(container.getMaxStackSize(itemStack)); // Leaf - Fix hopper item loss with oversized stacks
+                 }
+                 // Spigot end
+                 setIgnoreBlockEntityUpdates(true); // Paper - Perf: Optimize Hoppers // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
+@@ -711,7 +732,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+                 success = true;
+             } else if (canMergeItems(current, itemStack)) {
+                 int space = Math.min(itemStack.getMaxStackSize(), container.getMaxStackSize()) - current.getCount(); // Paper - Make hoppers respect inventory max stack size
+-                int count = Math.min(itemStack.getCount(), space);
++                int count = Math.max(0, Math.min(itemStack.getCount(), space)); // Leaf - Fix hopper item loss with oversized stacks
+                 itemStack.shrink(count);
+                 current.grow(count);
+                 success = count > 0;
+@@ -1668,7 +1689,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+                 if (vanillaSingle && !transferSuccess && !takenItem.isEmpty()) {
+                     itemStack.setCount(originalCount);
+                     if (originalCount == 1) {
+-                        from.setItem(fromSlot, itemStack);
++                        restoreStack(from, fromSlot, itemStack); // Leaf - Fix hopper item loss with oversized stacks
+                     }
+                     // Only undo the removal and restoration, leaving any other inventory changes visible.
+                     fromStackList.rollbackModCount(2, fromSlot);
+@@ -1676,12 +1697,12 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+                     // Return only the remainder, including when the destination accepted part of the batch.
+                     ItemStack restoredStack = fromStackList.get(fromSlot);
+                     if (restoredStack.isEmpty()) {
+-                        from.setItem(fromSlot, takenItem);
++                        restoreStack(from, fromSlot, takenItem); // Leaf - Fix hopper item loss with oversized stacks
+                     } else {
+                         restoredStack.grow(takenItem.getCount());
+                         // Vanilla restores the stack in place. Calling setItem also sends a comparator update.
+                         if (amount != 1 || !org.dreeam.leaf.config.modules.gameplay.VanillaHopper.enabled) {
+-                            from.setItem(fromSlot, restoredStack);
++                            restoreStack(from, fromSlot, restoredStack); // Leaf - Fix hopper item loss with oversized stacks
+                         }
+                     }
+                 }
