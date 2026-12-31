@@ -70,8 +70,17 @@ public final class AsyncTracker {
         TrackerSlice[] slices = len <= exec.threadCount() * min ? slice.chunks(min) : slice.splitEvenly(exec.threadCount());
         @SuppressWarnings("unchecked")
         Future<TrackerCtx>[] futures = new Future[slices.length];
-        for (int i = 0; i < futures.length; i++) {
-            futures[i] = exec.submitOrRun(new TrackerTask(world, slices[i], cap));
+        int submitted = 0;
+        try {
+            for (; submitted < futures.length; ++submitted) {
+                futures[submitted] = exec.submitOrRun(new TrackerTask(world, slices[submitted], cap));
+            }
+        } catch (final Throwable failure) {
+            if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
+                exec.unpark();
+                drain(futures, submitted);
+            }
+            throw failure;
         }
         exec.unpark();
         this.fut = futures;
@@ -123,15 +132,35 @@ public final class AsyncTracker {
     }
 
     public void onTickEnd() {
-        Future<TrackerCtx>[] task = this.fut;
-        this.fut = null;
-        if (task == null) {
-            return;
-        }
-        handle(task);
+        this.finishPending();
     }
 
-    private static void handle(final Future<TrackerCtx>[] futures) {
+    // An interrupted wait skips dispatch without turning the interrupt into a server crash.
+    public boolean finishPending() {
+        final Future<TrackerCtx>[] task = this.fut;
+        this.fut = null;
+        return task == null || handle(task);
+    }
+
+    public void discardPending() {
+        final Future<TrackerCtx>[] task = this.fut;
+        if (task != null) {
+            drain(task, task.length);
+            this.fut = null;
+        }
+    }
+
+    private static void drain(final Future<TrackerCtx>[] futures, final int submitted) {
+        for (int i = 0; i < submitted; ++i) {
+            try {
+                com.google.common.util.concurrent.Uninterruptibles.getUninterruptibly(futures[i]);
+            } catch (final ExecutionException ignored) {
+                // Do not dispatch tracker results or replace the original failure.
+            }
+        }
+    }
+
+    private static boolean handle(final Future<TrackerCtx>[] futures) {
         try {
             TrackerCtx ctx = futures[0].get();
             @SuppressWarnings("unchecked")
@@ -140,10 +169,17 @@ public final class AsyncTracker {
                 packets[i - 1] = ctx.join(futures[i].get());
             }
             ctx.handle(packets);
-        } catch (final InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } catch (final ExecutionException e) {
-            throw new RuntimeException(e);
+            return true;
+        } catch (final Throwable failure) {
+            if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
+                drain(futures, futures.length);
+            }
+            if (failure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+            com.google.common.base.Throwables.throwIfUnchecked(failure);
+            throw new RuntimeException(failure);
         }
     }
 }

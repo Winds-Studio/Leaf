@@ -3,6 +3,7 @@ package org.dreeam.leaf.async.world;
 import ca.spottedleaf.moonrise.common.util.TickThread;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import org.dreeam.leaf.config.modules.async.MultithreadedTracker;
 import org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking;
 import org.jspecify.annotations.NullMarked;
 
@@ -98,6 +99,53 @@ public final class ParallelWorldTicker implements AutoCloseable {
         this.submitOrder.clear();
         if (failure != null) {
             throw failure;
+        }
+    }
+
+    public void discardPending(final Throwable failure) {
+        for (final ServerLevel level : this.server.getAllLevels()) {
+            if (MultithreadedTracker.enabled) {
+                level.leaf$asyncTracker.discardPending();
+            }
+            level.pwt$drainChunkCompletions(false);
+        }
+        if (Thread.interrupted()) {
+            failure.addSuppressed(new InterruptedException("Interrupted during parallel world tick failure cleanup"));
+        }
+    }
+
+    public void finishTick() {
+        if (MultithreadedTracker.enabled) {
+            boolean complete = true;
+            try {
+                for (final ServerLevel level : this.server.getAllLevels()) {
+                    if (complete) {
+                        complete = level.leaf$asyncTracker.finishPending();
+                    } else {
+                        level.leaf$asyncTracker.discardPending();
+                    }
+                }
+            } catch (final Throwable failure) {
+                this.discardPending(failure);
+                throw failure;
+            }
+            if (!complete) {
+                // A restored interrupt would fail the next world's semaphore acquisition.
+                if (Thread.interrupted()) {
+                    MinecraftServer.LOGGER.warn("Interrupted while waiting for entity tracking; skipped remaining tracker results for this tick");
+                }
+                return;
+            }
+        }
+        this.server.pwt$deliveringChunkCallbacks = true;
+        try {
+            for (final ServerLevel level : this.server.getAllLevels()) {
+                if (this.server.getLevel(level.dimension()) == level) {
+                    level.pwt$drainChunkCompletions(true);
+                }
+            }
+        } finally {
+            this.server.pwt$deliveringChunkCallbacks = false;
         }
     }
 
