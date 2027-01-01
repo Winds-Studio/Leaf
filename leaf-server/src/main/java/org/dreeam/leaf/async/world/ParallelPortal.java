@@ -33,6 +33,33 @@ public final class ParallelPortal {
         return null;
     }
 
+    // Bukkit can replace a transition or start a nested teleport with the same cause.
+    public static @Nullable TeleportGuard beforeTeleport(final Entity entity, final TeleportTransition transition) {
+        final PortalProcessor portal = entity.portalProcess;
+        if (portal == null || !portal.isParallelTeleportPending()) {
+            return null;
+        }
+        final BlockPos deferredEntry = portal.parallelDestination == transition ? portal.getEntryPosition().immutable() : null;
+        return new TeleportGuard(portal, portal.getParallelTeleportId(), deferredEntry);
+    }
+
+    public record TeleportGuard(PortalProcessor portal, int requestId, @Nullable BlockPos deferredEntry) {
+        private boolean isPending() {
+            return this.portal.getParallelTeleportId() == this.requestId && this.portal.isParallelTeleportPending();
+        }
+
+        public boolean isStale(final Entity entity) {
+            return this.deferredEntry != null && (entity.portalProcess != this.portal || !this.isPending()
+                || !this.deferredEntry.equals(this.portal.getEntryPosition()) || !entity.valid || !entity.canUsePortal(false));
+        }
+
+        public void onSuccess() {
+            if (this.deferredEntry == null && this.isPending()) {
+                this.portal.confirmParallelAsHandled();
+            }
+        }
+    }
+
     // A dimension transfer can forward both the scheduler and the processor to a different entity.
     private record PendingTeleport(
         int entityId, ResourceKey<Level> dimension, PortalProcessor portal, int requestId, BlockPos entry
@@ -46,6 +73,7 @@ public final class ParallelPortal {
                 final TeleportTransition destination = this.portal.getPortalDestination(current, entity);
                 // Portal events may move the entity or start another request on the same processor.
                 if (destination != null && this.isCurrent(entity, current)) {
+                    this.portal.parallelDestination = destination;
                     entity.teleportToPortalDestination(current, destination);
                 }
             } finally {
@@ -64,6 +92,7 @@ public final class ParallelPortal {
             if (this.portal.getParallelTeleportId() != this.requestId) {
                 return;
             }
+            this.portal.parallelDestination = null;
             if (this.portal.isParallelCancelledByPlugin()) {
                 if (entity.portalProcess == this.portal) {
                     entity.portalProcess = null;

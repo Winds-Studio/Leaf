@@ -68,6 +68,7 @@ public final class ParallelWorldTicker implements AutoCloseable {
                 return null;
             } finally {
                 if (thread != null) {
+                    thread.blockLockCheckEvent = null;
                     thread.currentTickingServerLevel = null;
                 }
                 this.server.serverLevelTickingSemaphore.release();
@@ -119,11 +120,16 @@ public final class ParallelWorldTicker implements AutoCloseable {
     }
 
     public void discardPending(final Throwable failure) {
-        for (final ServerLevel level : this.server.getAllLevels()) {
-            if (MultithreadedTracker.enabled) {
-                level.leaf$asyncTracker.discardPending();
-            }
-            level.pwt$drainChunkCompletions(false);
+        if (MultithreadedTracker.enabled) {
+            for (final ServerLevel level : this.server.getAllLevels()) level.leaf$asyncTracker.discardPending();
+        }
+        // Exceptional completion can synchronously wait on another request in the same batch.
+        final boolean previous = this.server.pwt$finishingWorldBatch;
+        this.server.pwt$finishingWorldBatch = true;
+        try {
+            for (final ServerLevel level : this.server.getAllLevels()) level.pwt$drainChunkCompletions(false);
+        } finally {
+            this.server.pwt$finishingWorldBatch = previous;
         }
         if (Thread.interrupted()) {
             failure.addSuppressed(new InterruptedException("Interrupted during parallel world tick failure cleanup"));
@@ -132,25 +138,16 @@ public final class ParallelWorldTicker implements AutoCloseable {
 
     public void finishTick() {
         if (MultithreadedTracker.enabled) {
-            boolean complete = true;
+            this.server.pwt$finishingWorldBatch = true;
             try {
                 for (final ServerLevel level : this.server.getAllLevels()) {
-                    if (complete) {
-                        complete = level.leaf$asyncTracker.finishPending();
-                    } else {
-                        level.leaf$asyncTracker.discardPending();
-                    }
+                    level.leaf$asyncTracker.onTickEnd();
                 }
             } catch (final Throwable failure) {
                 this.discardPending(failure);
                 throw failure;
-            }
-            if (!complete) {
-                // A restored interrupt would fail the next world's semaphore acquisition.
-                if (Thread.interrupted()) {
-                    MinecraftServer.LOGGER.warn("Interrupted while waiting for entity tracking; skipped remaining tracker results for this tick");
-                }
-                return;
+            } finally {
+                this.server.pwt$finishingWorldBatch = false;
             }
         }
         this.server.pwt$deliveringChunkCallbacks = true;

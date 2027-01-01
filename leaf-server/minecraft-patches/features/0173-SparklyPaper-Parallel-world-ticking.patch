@@ -12,107 +12,189 @@ Co-authored-by: MrlingXD <90316914+wling-art@users.noreply.github.com>
 Commit: a274e6617255a93d567efdf00762e492aa2df535
 
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
-index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..d3df04e55b3f6f4793f5ef880f820a387417a49a 100644
+index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..86c437a91abf0f795613e6627bfb9e5cd20ce350 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkHolderManager.java
 @@ -87,6 +87,7 @@ public final class ChunkHolderManager {
      private long currentTick;
  
      private final ArrayDeque<NewChunkHolder> pendingFullLoadUpdate = new ArrayDeque<>();
-+    private ArrayDeque<NewChunkHolder> pwt$midTickFullUpdates; // Leaf - SparklyPaper - parallel world ticking
++    private ArrayDeque<NewChunkHolder> pwt$midTickFullUpdates; // Leaf - SparklyPaper: Parallel world ticking
      private final MultiThreadedQueue<NewChunkHolder> offThreadPendingFullLoadUpdate = new MultiThreadedQueue<>();
      private final ObjectRBTreeSet<NewChunkHolder> autoSaveQueue = new ObjectRBTreeSet<>((final NewChunkHolder c1, final NewChunkHolder c2) -> {
          if (c1 == c2) {
-@@ -1165,16 +1166,30 @@ public final class ChunkHolderManager {
+@@ -594,6 +595,58 @@ public final class ChunkHolderManager {
+         }
+     }
+ 
++    // Leaf start - SparklyPaper: Parallel world ticking
++    private boolean pwt$checkTicketTarget(final int x, final int z, final TicketType type, final Object identifier) {
++        final long key = CoordinateUtils.getChunkKey(x, z);
++        // The full-chunk map still contains the entry during its unload callback.
++        final NewChunkHolder holder = this.chunkHolders.get(key);
++        if (holder == null || holder.getTicketLevel() > ChunkLevel.FULL_CHUNK_LEVEL
++            || this.world.getChunkSource().moonrise$getFullChunkIfLoaded(x, z) == null) {
++            final TicketSet tickets = this.tickets.get(key);
++            if (tickets != null) {
++                for (final Ticket<?> ticket : tickets) {
++                    if (ticket.getType() == type && ticket.moonrise$getIdentifier() == identifier) return false;
++                }
++            }
++            this.world.getChunkSource().pwt$checkSyncLoad(x, z);
++        }
++        return true;
++    }
++
++    public boolean pwt$addTicketIfLoaded(final int x, final int z, final TicketType type, final Object identifier) {
++        final ReentrantAreaLock.Node lock = this.ticketLockArea.lock(x, z);
++        try {
++            return this.pwt$checkTicketTarget(x, z, type, identifier)
++                && this.addTicketAtLevel(type, CoordinateUtils.getChunkKey(x, z), net.minecraft.server.level.ChunkMap.FORCED_TICKET_LEVEL, identifier, false);
++        } finally {
++            this.ticketLockArea.unlock(lock);
++        }
++    }
++
++    public java.util.BitSet pwt$addForcedTickets(final int minX, final int minZ, final int maxX, final int maxZ) {
++        final java.util.BitSet added = new java.util.BitSet();
++        final ReentrantAreaLock.Node lock = this.ticketLockArea.lock(minX, minZ, maxX, maxZ);
++        try {
++            // Validate the entire command under one lock before committing any permanent tickets.
++            int index = 0;
++            for (int x = minX; x <= maxX; ++x) {
++                for (int z = minZ; z <= maxZ; ++z) {
++                    if (this.pwt$checkTicketTarget(x, z, TicketType.FORCED, null)) added.set(index);
++                    ++index;
++                }
++            }
++            final int height = maxZ - minZ + 1;
++            for (int i = added.nextSetBit(0); i >= 0; i = added.nextSetBit(i + 1)) {
++                final long key = CoordinateUtils.getChunkKey(minX + i / height, minZ + i % height);
++                if (!this.addTicketAtLevel(TicketType.FORCED, key, net.minecraft.server.level.ChunkMap.FORCED_TICKET_LEVEL, null, false)) added.clear(i);
++            }
++            return added;
++        } finally {
++            this.ticketLockArea.unlock(lock);
++        }
++    }
++    // Leaf end - SparklyPaper: Parallel world ticking
++
+     // supposed to return true if the ticket was added and did not replace another
+     // but, we always return false if the ticket cannot be added
+     public <T> boolean addTicketAtLevel(final TicketType type, final long chunk, final int level, final T identifier) {
+@@ -1165,16 +1218,30 @@ public final class ChunkHolderManager {
          return ret;
      }
  
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    private boolean isTickThreadForWorld() {
 +        return org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
 +            ? TickThread.isTickThreadFor(this.world) : TickThread.isTickThread();
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
 +
      void addChangedStatuses(final List<NewChunkHolder> changedFullStatus) {
          if (changedFullStatus.isEmpty()) {
              return;
          }
 -        if (!TickThread.isTickThread()) {
-+        if (!this.isTickThreadForWorld()) { // Leaf - SparklyPaper - parallel world ticking
++        if (!this.isTickThreadForWorld()) { // Leaf - SparklyPaper: Parallel world ticking
              // These will be handled on the next ServerChunkCache$MainThreadExecutor#pollTask, as it runs the distance manager update
              // which will invoke processTicketUpdates
              this.offThreadPendingFullLoadUpdate.addAll(changedFullStatus);
          } else {
 -            final ArrayDeque<NewChunkHolder> pendingFullLoadUpdate = this.pendingFullLoadUpdate;
-+            // Leaf start - SparklyPaper - parallel world ticking
++            // Leaf start - SparklyPaper: Parallel world ticking
 +            // A later ticket purge must process its own downgrades without publishing mid-tick loads.
 +            final boolean defer = this.taskScheduler.pwt$deferFullUpdates();
 +            if (defer && this.pwt$midTickFullUpdates == null) {
 +                this.pwt$midTickFullUpdates = new ArrayDeque<>();
 +            }
 +            final ArrayDeque<NewChunkHolder> pendingFullLoadUpdate = defer ? this.pwt$midTickFullUpdates : this.pendingFullLoadUpdate;
-+            // Leaf end - SparklyPaper - parallel world ticking
++            // Leaf end - SparklyPaper: Parallel world ticking
              for (int i = 0, len = changedFullStatus.size(); i < len; ++i) {
                  pendingFullLoadUpdate.add(changedFullStatus.get(i));
              }
-@@ -1191,7 +1206,13 @@ public final class ChunkHolderManager {
+@@ -1191,7 +1258,13 @@ public final class ChunkHolderManager {
  
      // note: never call while inside the chunk system, this will absolutely break everything
      public void processUnloads() {
 -        TickThread.ensureTickThread("Cannot unload chunks off-main");
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
 +            TickThread.ensureTickThread(world, "Cannot unload chunks off-main");
 +        } else {
 +            TickThread.ensureTickThread("Cannot unload chunks off-main");
 +        }
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
  
          if (BLOCK_TICKET_UPDATES.get() == Boolean.TRUE) {
              throw new IllegalStateException("Cannot unload chunks recursively");
-@@ -1471,6 +1492,8 @@ public final class ChunkHolderManager {
+@@ -1471,6 +1544,8 @@ public final class ChunkHolderManager {
          return Boolean.FALSE;
      });
  
-+    public boolean areTicketUpdatesBlocked() { return BLOCK_TICKET_UPDATES.get() == Boolean.TRUE; } // Leaf - SparklyPaper - parallel world ticking
++    public boolean areTicketUpdatesBlocked() { return BLOCK_TICKET_UPDATES.get() == Boolean.TRUE; } // Leaf - SparklyPaper: Parallel world ticking
 +
      public Boolean blockTicketUpdates() {
          final Boolean ret = BLOCK_TICKET_UPDATES.get();
          BLOCK_TICKET_UPDATES.set(Boolean.TRUE);
-@@ -1485,7 +1508,7 @@ public final class ChunkHolderManager {
-         if (BLOCK_TICKET_UPDATES.get() == Boolean.TRUE) {
+@@ -1481,11 +1556,28 @@ public final class ChunkHolderManager {
+         BLOCK_TICKET_UPDATES.set(before);
+     }
+ 
+-    public boolean processTicketUpdates() {
+-        if (BLOCK_TICKET_UPDATES.get() == Boolean.TRUE) {
++    // Leaf start - SparklyPaper: Parallel world ticking
++    void addLoadTicket(final TicketType type, final long key, final int level, final Long id) {
++        // A blocked update would throw before the load installs its ticket removal callback.
++        this.checkTicketUpdates();
++        this.addTicketAtLevel(type, key, level, id);
++        this.processTicketUpdatesUnchecked();
++    }
++
++    private void checkTicketUpdates() {
++        if (this.areTicketUpdatesBlocked()) {
              throw new IllegalStateException("Cannot update ticket level while unloading chunks or updating entity manager");
          }
 -        final boolean isTickThread = TickThread.isTickThread();
-+        final boolean isTickThread = this.isTickThreadForWorld(); // Leaf - SparklyPaper - parallel world ticking
++    }
++
++    public boolean processTicketUpdates() {
++        this.checkTicketUpdates();
++        return this.processTicketUpdatesUnchecked();
++    }
++
++    private boolean processTicketUpdatesUnchecked() {
++        final boolean isTickThread = this.isTickThreadForWorld();
++        // Leaf end - SparklyPaper: Parallel world ticking
  
          if (!PlatformHooks.get().allowAsyncTicketUpdates() && !isTickThread) {
              TickThread.ensureTickThread("Cannot asynchronously process ticket updates");
-@@ -1514,7 +1537,7 @@ public final class ChunkHolderManager {
+@@ -1514,7 +1606,7 @@ public final class ChunkHolderManager {
              }
          }
  
 -        if (isTickThread) {
-+        if (isTickThread && !this.taskScheduler.pwt$deferFullUpdates()) { // Leaf - SparklyPaper - parallel world ticking
++        if (isTickThread && !this.taskScheduler.pwt$deferFullUpdates()) { // Leaf - SparklyPaper: Parallel world ticking
              ret |= this.processPendingFullUpdate();
          }
  
-@@ -1536,21 +1559,83 @@ public final class ChunkHolderManager {
+@@ -1536,21 +1628,83 @@ public final class ChunkHolderManager {
          while ((toUpdate = offThreadPendingFullLoadUpdate.poll()) != null) {
              pendingFullLoadUpdate.add(toUpdate);
          }
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (this.pwt$midTickFullUpdates != null && !TickThread.isServerLevelTickThread()) {
 +            while ((toUpdate = this.pwt$midTickFullUpdates.poll()) != null) {
 +                pendingFullLoadUpdate.add(toUpdate);
 +            }
 +            this.pwt$midTickFullUpdates = null;
 +        }
-+        // Leaf end - SparklyPaper - parallel world ticking
-     }
- 
-+    // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
++    }
++
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    // Only promote the requested holder; draining the queue here would fire unrelated chunk events on the worker.
 +    public void pwt$requireFullUpdate(final int chunkX, final int chunkZ) {
 +        if (this.pwt$midTickFullUpdates != null && TickThread.isServerLevelTickThread()) {
@@ -124,8 +206,8 @@ index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..d3df04e55b3f6f4793f5ef880f820a38
 +                }
 +            }
 +        }
-+    }
-+
+     }
+ 
 +    // Synchronous loads may re-enter dispatch; unloading this world is safe only after the outer call returns.
 +    private int pwt$chunkDispatchDepth;
 +
@@ -153,7 +235,7 @@ index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..d3df04e55b3f6f4793f5ef880f820a38
 +            this.processPendingFullUpdate();
 +        }
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
 +
      // only call on tick thread
      private boolean processPendingFullUpdate() {
@@ -163,7 +245,7 @@ index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..d3df04e55b3f6f4793f5ef880f820a38
  
 -        boolean ret = false;
 -
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
          if (pendingFullLoadUpdate.isEmpty()) {
 -            // avoid allocating changedFullStatus
 -            return ret;
@@ -171,42 +253,42 @@ index 8d0fc4df60a1afbae31a6b222ff217624d4471c8..d3df04e55b3f6f4793f5ef880f820a38
 +        }
 +        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
 +            return this.pwt$drainFullUpdates(pendingFullLoadUpdate);
-         }
++        }
 +        ++this.pwt$chunkDispatchDepth;
 +        try {
 +            return this.pwt$drainFullUpdates(pendingFullLoadUpdate);
 +        } finally {
 +            --this.pwt$chunkDispatchDepth;
-+        }
+         }
 +    }
  
 +    private boolean pwt$drainFullUpdates(final ArrayDeque<NewChunkHolder> pendingFullLoadUpdate) {
 +        boolean ret = false;
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
          final List<NewChunkHolder> changedFullStatus = new ArrayList<>();
  
          NewChunkHolder holder;
-@@ -1578,6 +1663,11 @@ public final class ChunkHolderManager {
+@@ -1578,6 +1732,11 @@ public final class ChunkHolderManager {
              priority,
              holders -> future.complete(null)
          );
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (ticketType == TicketType.SPAWN_SEARCH && radius == 0 && TickThread.isTickThreadFor(this.world)) {
 +            this.pwt$requireFullUpdate(chunkPos.x(), chunkPos.z());
 +        }
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
          return future;
      }
  
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
-index 130fc0ea8326ab406910b5429acd99ea91708db2..026b2493fe23c03cec280fefaa126a8ac1bf2ac6 100644
+index 130fc0ea8326ab406910b5429acd99ea91708db2..d00dae1728c73c3ed4dc25c74445cc81f5787881 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/ChunkTaskScheduler.java
 @@ -115,6 +115,7 @@ public final class ChunkTaskScheduler {
      public final BalancedPrioritisedThreadPool.OrderedStreamGroup.Queue saveExecutor;
  
      private final PrioritisedTaskQueue mainThreadExecutor = new PrioritisedTaskQueue();
-+    public static final long PWT_NEW_CHUNK = 1L; // Leaf - SparklyPaper - parallel world ticking
++    public static final long PWT_NEW_CHUNK = 1L; // Leaf - SparklyPaper: Parallel world ticking
  
      public final ChunkHolderManager chunkHolderManager;
  
@@ -214,54 +296,46 @@ index 130fc0ea8326ab406910b5429acd99ea91708db2..026b2493fe23c03cec280fefaa126a8a
          ((ChunkSystemMinecraftServer)this.world.getServer()).moonrise$setChunkSystemCrash(new RuntimeException("Chunk system crash propagated from unrecoverableChunkSystemFailure", reportedException));
      }
  
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    boolean pwt$deferFullUpdates() {
 +        return org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
 +            && TickThread.isServerLevelTickThread() && this.world.getChunkSource().mainThreadProcessor.pwt$deferFullUpdates();
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
 +
      public boolean executeMainThreadTask() {
          TickThread.ensureTickThread("Cannot execute main thread task off-main");
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (this.pwt$deferFullUpdates()) {
 +            // The default queue ignores stream IDs for ordering. Leave fresh conversions queued until decoration can run.
 +            final PrioritisedExecutor.PrioritisedTask task = this.mainThreadExecutor.peekFirst();
 +            return task != null && task.getStream() != PWT_NEW_CHUNK && task.execute();
 +        }
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
          return this.mainThreadExecutor.executeTask();
      }
  
-@@ -352,6 +367,26 @@ public final class ChunkTaskScheduler {
+@@ -352,6 +367,13 @@ public final class ChunkTaskScheduler {
          this.chunkHolderManager.lowerPriority(x, z, priority);
      }
  
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    private void pwt$completeChunk(final Consumer<? super LevelChunk> onComplete, final LevelChunk chunk, final long chunkKey,
 +                                   final int minLevel, final Long chunkReference) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
-+            && onComplete instanceof ServerLevel.PwtChunkCallback<?> callback && TickThread.isServerLevelTickThread() && !callback.pwt$canCompleteInline()) {
-+            this.world.pwt$deferChunkCompletion(deliver -> this.pwt$completeChunk(deliver ? onComplete : null, chunk, chunkKey, minLevel, chunkReference));
-+            return;
-+        }
-+        try {
-+            if (onComplete != null) {
-+                this.chunkHolderManager.pwt$acceptChunkCallback(onComplete, chunk);
-+            }
-+        } finally {
-+            if (chunkReference != null) {
-+                this.chunkHolderManager.removeTicketAtLevel(CHUNK_LOAD, chunkKey, minLevel, chunkReference);
-+            }
-+        }
++        org.dreeam.leaf.async.world.ChunkLoadCompletion.complete(this.world, this.chunkHolderManager, onComplete, chunk, chunkKey, minLevel, chunkReference);
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
 +
      public void scheduleTickingState(final int chunkX, final int chunkZ, final FullChunkStatus toStatus,
                                       final boolean addTicket, final Priority priority,
                                       final Consumer<LevelChunk> onComplete) {
-@@ -384,17 +419,7 @@ public final class ChunkTaskScheduler {
-             this.chunkHolderManager.processTicketUpdates();
+@@ -380,21 +402,10 @@ public final class ChunkTaskScheduler {
+         final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
+ 
+         if (addTicket) {
+-            this.chunkHolderManager.addTicketAtLevel(CHUNK_LOAD, chunkKey, minLevel, chunkReference);
+-            this.chunkHolderManager.processTicketUpdates();
++            this.chunkHolderManager.addLoadTicket(CHUNK_LOAD, chunkKey, minLevel, chunkReference); // Leaf - SparklyPaper: Parallel world ticking
          }
  
 -        final Consumer<LevelChunk> loadCallback = onComplete == null && !addTicket ? null : (final LevelChunk chunk) -> {
@@ -275,11 +349,11 @@ index 130fc0ea8326ab406910b5429acd99ea91708db2..026b2493fe23c03cec280fefaa126a8a
 -                }
 -            }
 -        };
-+        final Consumer<LevelChunk> loadCallback = onComplete == null && !addTicket ? null : chunk -> this.pwt$completeChunk(onComplete, chunk, chunkKey, minLevel, chunkReference); // Leaf - SparklyPaper - parallel world ticking
++        final Consumer<LevelChunk> loadCallback = onComplete == null && !addTicket ? null : chunk -> this.pwt$completeChunk(onComplete, chunk, chunkKey, minLevel, chunkReference); // Leaf - SparklyPaper: Parallel world ticking
  
          final boolean scheduled;
          final LevelChunk chunk;
-@@ -455,19 +480,13 @@ public final class ChunkTaskScheduler {
+@@ -455,19 +466,13 @@ public final class ChunkTaskScheduler {
              return;
          }
          this.scheduleChunkLoad(chunkX, chunkZ, ChunkStatus.EMPTY, addTicket, priority, (final ChunkAccess chunk) -> {
@@ -295,49 +369,84 @@ index 130fc0ea8326ab406910b5429acd99ea91708db2..026b2493fe23c03cec280fefaa126a8a
 -                        onComplete.accept(null);
 -                    }
 -                }
-+            // Leaf start - SparklyPaper - parallel world ticking
++            // Leaf start - SparklyPaper: Parallel world ticking
 +            if (chunk != null && chunk.getPersistedStatus().isOrAfter(toStatus)) {
 +                this.scheduleChunkLoad(chunkX, chunkZ, toStatus, addTicket, priority, onComplete);
 +            } else if (onComplete != null) {
 +                this.pwt$completeChunk(onComplete, null, 0L, 0, null);
              }
-+            // Leaf end - SparklyPaper - parallel world ticking
++            // Leaf end - SparklyPaper: Parallel world ticking
          });
      }
  
-@@ -535,6 +554,7 @@ public final class ChunkTaskScheduler {
+@@ -535,10 +540,10 @@ public final class ChunkTaskScheduler {
              );
          }
  
-+        this.world.getChunkSource().pwt$checkSyncLoad(chunkX, chunkZ); // Leaf - SparklyPaper - parallel world ticking
++        this.world.getChunkSource().pwt$checkSyncLoad(chunkX, chunkZ); // Leaf - SparklyPaper: Parallel world ticking
          final Long ticketId = getNextNonFullLoadId();
          final int ticketLevel = getTicketLevel(status);
-         this.chunkHolderManager.addTicketAtLevel(NON_FULL_CHUNK_LOAD, chunkX, chunkZ, ticketLevel, ticketId);
+-        this.chunkHolderManager.addTicketAtLevel(NON_FULL_CHUNK_LOAD, chunkX, chunkZ, ticketLevel, ticketId);
+-        this.chunkHolderManager.processTicketUpdates();
++        this.chunkHolderManager.addLoadTicket(NON_FULL_CHUNK_LOAD, CoordinateUtils.getChunkKey(chunkX, chunkZ), ticketLevel, ticketId); // Leaf - SparklyPaper: Parallel world ticking
+ 
+         this.beginChunkLoadForNonFullSync(chunkX, chunkZ, status, Priority.BLOCKING);
+ 
+@@ -563,6 +568,19 @@ public final class ChunkTaskScheduler {
+                                   final Priority priority, final Consumer<ChunkAccess> onComplete) {
+         if (!TickThread.isTickThreadFor(this.world, chunkX, chunkZ)) {
+             this.scheduleChunkTask(chunkX, chunkZ, () -> {
++                // Leaf start - SparklyPaper: Parallel world ticking
++                // An earlier callback in the same level snapshot may have closed this world.
++                if (this.hasShutdown()) {
++                    if (onComplete != null) {
++                        try {
++                            onComplete.accept(null);
++                        } catch (final Throwable failure) {
++                            LOGGER.error("Failed to process chunk callback after world unload", failure);
++                        }
++                    }
++                    return;
++                }
++                // Leaf end - SparklyPaper: Parallel world ticking
+                 ChunkTaskScheduler.this.scheduleChunkLoad(chunkX, chunkZ, toStatus, addTicket, priority, onComplete);
+             }, priority);
+             return;
+@@ -585,8 +603,7 @@ public final class ChunkTaskScheduler {
+         final long chunkKey = CoordinateUtils.getChunkKey(chunkX, chunkZ);
+ 
+         if (addTicket) {
+-            this.chunkHolderManager.addTicketAtLevel(CHUNK_LOAD, chunkKey, minLevel, chunkReference);
+-            this.chunkHolderManager.processTicketUpdates();
++            this.chunkHolderManager.addLoadTicket(CHUNK_LOAD, chunkKey, minLevel, chunkReference); // Leaf - SparklyPaper: Parallel world ticking
+         }
+ 
+         final Consumer<ChunkAccess> loadCallback = onComplete == null && !addTicket ? null : (final ChunkAccess chunk) -> {
 diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkFullTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkFullTask.java
-index f41b3247df8c3e088f253d40a333fac73cfd54e3..d98248f5b5efd72ac8b20df3ec5bde87b86225cb 100644
+index f41b3247df8c3e088f253d40a333fac73cfd54e3..5cfdd7227320e484401aab1866004ec7285d4c78 100644
 --- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkFullTask.java
 +++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkFullTask.java
 @@ -36,6 +36,11 @@ public final class ChunkFullTask extends ChunkProgressionTask implements Runnabl
          this.chunkHolder = chunkHolder;
          this.fromChunk = fromChunk;
          this.convertToFullTask = scheduler.createChunkTask(chunkX, chunkZ, this, priority);
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (!(fromChunk instanceof ImposterProtoChunk) && org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
 +            this.convertToFullTask.setStream(ChunkTaskScheduler.PWT_NEW_CHUNK);
 +        }
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
      }
  
      @Override
 diff --git a/io/papermc/paper/entity/activation/ActivationRange.java b/io/papermc/paper/entity/activation/ActivationRange.java
-index 58934667245db79ebdc650695a24762b810f2520..0e3ebada611eced84eae2d43188d5e408bf5c6de 100644
+index 58934667245db79ebdc650695a24762b810f2520..6bc66bb23c4a0117803777748b9866b76a940887 100644
 --- a/io/papermc/paper/entity/activation/ActivationRange.java
 +++ b/io/papermc/paper/entity/activation/ActivationRange.java
 @@ -94,6 +94,7 @@ public final class ActivationRange {
      // Gale end - variable entity wake-up duration
  
      static AABB maxBB = new AABB(0, 0, 0, 0, 0, 0);
-+    private static final int ACTIVATION_TYPE_COUNT = ActivationType.values().length; // Leaf - SparklyPaper - parallel world ticking
++    private static final int ACTIVATION_TYPE_COUNT = ActivationType.values().length; // Leaf - SparklyPaper: Parallel world ticking
  
      /**
       * These entities are excluded from Activation range checks.
@@ -345,7 +454,7 @@ index 58934667245db79ebdc650695a24762b810f2520..0e3ebada611eced84eae2d43188d5e40
          maxRange = Math.max(maxRange, villagerActivationRange);
          maxRange = Math.min((world.spigotConfig.simulationDistance << 4) - 8, maxRange);
  
-+        final AABB[] activationBoxes = new AABB[ACTIVATION_TYPE_COUNT]; // Leaf - SparklyPaper - parallel world ticking
++        final AABB[] activationBoxes = new AABB[ACTIVATION_TYPE_COUNT]; // Leaf - SparklyPaper: Parallel world ticking
          for (final Player player : world.players()) {
              player.activatedTick = MinecraftServer.currentTick;
              if (world.spigotConfig.ignoreSpectatorActivation && player.isSpectator()) {
@@ -361,7 +470,7 @@ index 58934667245db79ebdc650695a24762b810f2520..0e3ebada611eced84eae2d43188d5e40
 -            ActivationType.WATER.boundingBox = player.getBoundingBox().inflate(waterActivationRange, worldHeight, waterActivationRange);
 -            ActivationType.FLYING_MONSTER.boundingBox = player.getBoundingBox().inflate(flyingActivationRange, worldHeight, flyingActivationRange);
 -            ActivationType.VILLAGER.boundingBox = player.getBoundingBox().inflate(villagerActivationRange, worldHeight, villagerActivationRange);
-+            // Leaf start - SparklyPaper - parallel world ticking
++            // Leaf start - SparklyPaper: Parallel world ticking
 +            final AABB playerBox = player.getBoundingBox();
 +            final AABB maxBB = playerBox.inflate(maxRange, worldHeight, maxRange);
 +            activationBoxes[ActivationType.MISC.ordinal()] = playerBox.inflate(miscActivationRange, worldHeight, miscActivationRange);
@@ -374,7 +483,7 @@ index 58934667245db79ebdc650695a24762b810f2520..0e3ebada611eced84eae2d43188d5e40
  
 -            final List<Entity> entities = world.getEntities((Entity) null, ActivationRange.maxBB, e -> true);
 +            final List<Entity> entities = world.getEntities((Entity) null, maxBB, e -> true);
-+            // Leaf end - SparklyPaper - parallel world ticking
++            // Leaf end - SparklyPaper: Parallel world ticking
              final boolean tickMarkers = world.paperConfig().entities.markers.tick;
              for (final Entity entity : entities) {
                  if (!tickMarkers && entity instanceof Marker) {
@@ -382,7 +491,7 @@ index 58934667245db79ebdc650695a24762b810f2520..0e3ebada611eced84eae2d43188d5e40
                  }
  
 -                ActivationRange.activateEntity(entity);
-+                ActivationRange.activateEntity(entity, activationBoxes); // Leaf - SparklyPaper - parallel world ticking
++                ActivationRange.activateEntity(entity, activationBoxes); // Leaf - SparklyPaper: Parallel world ticking
  
                  // Pufferfish start
                  if (org.dreeam.leaf.config.modules.opt.DynamicActivationofBrain.enabled && entity.getType().dabEnabled &&
@@ -391,19 +500,19 @@ index 58934667245db79ebdc650695a24762b810f2520..0e3ebada611eced84eae2d43188d5e40
       * @param entity
       */
 -    private static void activateEntity(final Entity entity) {
-+    private static void activateEntity(final Entity entity, final AABB[] activationBoxes) { // Leaf - SparklyPaper - parallel world ticking
++    private static void activateEntity(final Entity entity, final AABB[] activationBoxes) { // Leaf - SparklyPaper: Parallel world ticking
          if (MinecraftServer.currentTick > entity.activatedTick) {
              if (entity.defaultActivationState) { // Pufferfish - diff on change
                  entity.activatedTick = MinecraftServer.currentTick;
                  return;
              }
 -            if (entity.activationType.boundingBox.intersects(entity.getBoundingBox())) { // Pufferfish - diff on change
-+            if (activationBoxes[entity.activationType.ordinal()].intersects(entity.getBoundingBox())) { // Pufferfish - diff on change // Leaf - SparklyPaper - parallel world ticking
++            if (activationBoxes[entity.activationType.ordinal()].intersects(entity.getBoundingBox())) { // Pufferfish - diff on change // Leaf - SparklyPaper: Parallel world ticking
                  entity.activatedTick = MinecraftServer.currentTick;
              }
          }
 diff --git a/io/papermc/paper/redstone/RedstoneWireTurbo.java b/io/papermc/paper/redstone/RedstoneWireTurbo.java
-index f7820568b78f630e4d234d3dfb36c2167149777a..4244f71974fcf88940971b9d6054f2ec9fa32e0a 100644
+index f7820568b78f630e4d234d3dfb36c2167149777a..89d61fdd2903b364b742d7e732458588460d80da 100644
 --- a/io/papermc/paper/redstone/RedstoneWireTurbo.java
 +++ b/io/papermc/paper/redstone/RedstoneWireTurbo.java
 @@ -827,14 +827,12 @@ public final class RedstoneWireTurbo {
@@ -418,12 +527,12 @@ index f7820568b78f630e4d234d3dfb36c2167149777a..4244f71974fcf88940971b9d6054f2ec
          // is consistency to what this call returns, we may be able to cache it.
 -        final int k = worldIn.getBestNeighborSignal(upd.self);
 -        wire.shouldSignal = true;
-+        final int k = wire.getBlockSignal(worldIn, upd.self); // Leaf - SparklyPaper - parallel world ticking
++        final int k = wire.getBlockSignal(worldIn, upd.self); // Leaf - SparklyPaper: Parallel world ticking
  
          // The variable 'k' holds the maximum redstone power value of any adjacent blocks.
          // If 'k' has the highest level of all neighbors, then the power level of this
 diff --git a/net/minecraft/core/dispenser/DispenseItemBehavior.java b/net/minecraft/core/dispenser/DispenseItemBehavior.java
-index ca046e44445c68f430ac1936b1f6312386cd5569..5f669412134d70458d9911479aca468dfa89e6e2 100644
+index ca046e44445c68f430ac1936b1f6312386cd5569..dd772c8fe3310cb946ac355be9f6880638d9ded8 100644
 --- a/net/minecraft/core/dispenser/DispenseItemBehavior.java
 +++ b/net/minecraft/core/dispenser/DispenseItemBehavior.java
 @@ -308,8 +308,7 @@ public interface DispenseItemBehavior {
@@ -432,41 +541,42 @@ index ca046e44445c68f430ac1936b1f6312386cd5569..5f669412134d70458d9911479aca468d
  
 -                    treeType = net.minecraft.world.level.block.SaplingBlock.treeType;
 -                    net.minecraft.world.level.block.SaplingBlock.treeType = null;
-+                    treeType = net.minecraft.world.level.block.SaplingBlock.takeTreeTypeRT(); // Leaf - SparklyPaper - parallel world ticking
++                    treeType = net.minecraft.world.level.block.SaplingBlock.takeTreeTypeRT(); // Leaf - SparklyPaper: Parallel world ticking
                  }
                  // Paper end
                  // CraftBukkit start
 diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
-index 3107836391702720725ee7d872c9f2534de89935..93c45526f50b018be866322e48ee9714cb8e35ed 100644
+index 3107836391702720725ee7d872c9f2534de89935..e0afa883f26e16fa1686a23f9be527598cfcffa4 100644
 --- a/net/minecraft/server/MinecraftServer.java
 +++ b/net/minecraft/server/MinecraftServer.java
 @@ -336,6 +336,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      public boolean lagging = false; // Purpur - Lagging threshold
      protected boolean upnp = false; // Purpur - UPnP Port Forwarding
      public gg.pufferfish.pufferfish.util.AsyncExecutor mobSpawnExecutor = new gg.pufferfish.pufferfish.util.AsyncExecutor("Leaf Async Mob Spawn Thread"); // Pufferfish - optimize mob spawning // Leaf - Fix Pufferfish and Purpur patches - Unify thread name
-+    public java.util.concurrent.Semaphore serverLevelTickingSemaphore = null; // Leaf - SparklyPaper - parallel world ticking
++    public java.util.concurrent.Semaphore serverLevelTickingSemaphore = null; // Leaf - SparklyPaper: Parallel world ticking
      // Paper start - improve tick loop
      public final ca.spottedleaf.common.time.TickData tickTimes1s  = new ca.spottedleaf.common.time.TickData(java.util.concurrent.TimeUnit.SECONDS.toNanos(1L));
      public final ca.spottedleaf.common.time.TickData tickTimes5s  = new ca.spottedleaf.common.time.TickData(java.util.concurrent.TimeUnit.SECONDS.toNanos(5L));
-@@ -483,6 +484,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -483,6 +484,13 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      private long lastMidTickExecute;
      private long lastMidTickExecuteFailure;
  
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    private final org.dreeam.leaf.async.world.ParallelWorldTicker pwt$worldTicker = new org.dreeam.leaf.async.world.ParallelWorldTicker(this, this::tickLevel);
 +
++    public boolean pwt$finishingWorldBatch;
 +    public boolean pwt$deliveringChunkCallbacks;
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
 +
      private boolean tickMidTickTasks() {
          // give all worlds a fair chance at by targeting them all.
          // if we execute too many tasks, that's fine - we have logic to correctly handle overuse of allocated time.
-@@ -506,6 +513,28 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -506,6 +514,28 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      @Override
      public final void moonrise$executeMidTickTasks() {
          final long startTime = System.nanoTime();
-+        // Leaf start - SparklyPaper - parallel world ticking
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++        // Leaf start - SparklyPaper: Parallel world ticking
++        final ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
 +        if (thread != null) {
 +            final ServerLevel level = thread.currentTickingServerLevel;
 +            if (level == null || startTime - level.pwt$nextMidTick <= 0L) {
@@ -486,85 +596,85 @@ index 3107836391702720725ee7d872c9f2534de89935..93c45526f50b018be866322e48ee9714
 +            level.pwt$nextMidTick = now + (moreTasks ? backoff : Math.max(backoff, TASK_EXECUTION_FAILURE_BACKOFF));
 +            return;
 +        }
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
          if ((startTime - this.lastMidTickExecute) <= CHUNK_TASK_QUEUE_BACKOFF_MIN_TIME || (startTime - this.lastMidTickExecuteFailure) <= TASK_EXECUTION_FAILURE_BACKOFF) {
              // it's shown to be bad to constantly hit the queue (chunk loads slow to a crawl), even if no tasks are executed.
              // so, backoff to prevent this
-@@ -1100,6 +1129,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1100,6 +1130,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          // Paper start - rewrite chunk system
          // note: make sure we call deactivateTicketsOnClosing
          for (final ServerLevel world : this.getAllLevels()) {
-+            if (Thread.currentThread() == this.serverThread && !this.isIteratingOverLevels) world.pwt$drainChunkCompletions(false); // Leaf - SparklyPaper - parallel world ticking
++            if (Thread.currentThread() == this.serverThread && !this.isIteratingOverLevels) world.pwt$drainChunkCompletions(false); // Leaf - SparklyPaper: Parallel world ticking
              world.getChunkSource().deactivateTicketsOnClosing();
          }
          // Paper end - rewrite chunk system
-@@ -1241,7 +1271,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1241,7 +1272,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          }
          profiler.popPush("moonrise:run_all_chunk");
          // Paper start - rewrite chunk system
-+        final boolean parallelWorldTicking = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled; // Leaf - SparklyPaper - parallel world ticking
++        final boolean parallelWorldTicking = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled; // Leaf - SparklyPaper: Parallel world ticking
          for (final ServerLevel world : this.getAllLevels()) {
-+            // Leaf start - SparklyPaper - parallel world ticking
++            // Leaf start - SparklyPaper: Parallel world ticking
 +            // An earlier callback can unload or replace a world in this snapshot.
 +            if (parallelWorldTicking && this.getLevel(world.dimension()) != world) {
 +                continue;
 +            }
-+            // Leaf end - SparklyPaper - parallel world ticking
++            // Leaf end - SparklyPaper: Parallel world ticking
              profiler.push(world.toString() + " " + world.dimension().identifier()); // keep same formatting from regular tick, see tickChildren
  
              // note: legacy tasks may expect a distance manager update
-@@ -1251,6 +1288,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1251,6 +1289,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
              world.getChunkSource().mainThreadProcessor.executeAllRecentInternalTasks();
              profiler.popPush("moonrise:chunk_system_tasks");
              ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)world).moonrise$getChunkTaskScheduler().executeAllRecentlyQueuedMainThreadTasks();
-+            // Leaf start - SparklyPaper - parallel world ticking
++            // Leaf start - SparklyPaper: Parallel world ticking
 +            if (parallelWorldTicking && this.getLevel(world.dimension()) == world) {
 +                world.moonrise$getChunkTaskScheduler().chunkHolderManager.pwt$publishReadyChunks();
 +            }
-+            // Leaf end - SparklyPaper - parallel world ticking
++            // Leaf end - SparklyPaper: Parallel world ticking
              profiler.pop();
  
              profiler.pop(); // world name
-@@ -1828,6 +1870,23 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1828,6 +1871,23 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
      public final io.papermc.paper.threadedregions.EntityScheduler.EntitySchedulerTickList entitySchedulerTickList = new io.papermc.paper.threadedregions.EntityScheduler.EntitySchedulerTickList(); // Paper - optimise Folia entity scheduler
  
-+    // Leaf start - SparklyPaper - parallel world ticking - move level ticking logic out for branch convergence
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    private void tickLevel(final ServerLevel level, final BooleanSupplier haveTime) {
 +        try {
 +            final long levelTickStart = Util.getNanos();
 +            level.tick(haveTime);
 +            final long lastLevelTickTime = Util.getNanos() - levelTickStart;
-+            level.pwt$lastTickNanos = lastLevelTickTime; // Submit heaviest worlds first when worlds exceed PWT threads
++            level.pwt$lastTickNanos = lastLevelTickTime;
 +        } catch (Throwable t) {
 +            CrashReport report = CrashReport.forThrowable(t, "Exception ticking world");
 +            level.fillReportDetails(report);
 +            throw new ReportedException(report);
 +        } finally {
-+            level.explosionDensityCache.clear(); // Paper - Optimize explosions // Leaf - SparklyPaper - parallel world ticking - Clear on the ticking thread of the level
++            level.explosionDensityCache.clear(); // Paper - Optimize explosions // Leaf - SparklyPaper: Parallel world ticking
 +        }
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking - move level ticking logic out for branch convergence
++    // Leaf end - SparklyPaper: Parallel world ticking
 +
      protected void tickChildren(final BooleanSupplier haveTime) {
          ProfilerFiller profiler = Profiler.get();
          this.getPlayerList().getPlayers().forEach(playerx -> playerx.connection.suspendFlushing());
-@@ -1878,28 +1937,41 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1878,28 +1938,41 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          this.updateEffectiveRespawnData();
  
          this.isIteratingOverLevels = true; // Paper - Throw exception on world create while being ticked
 -        for (ServerLevel level : this.getAllLevels()) {
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        final boolean parallelWorldTicking = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled;
-+        try (final var ticker = parallelWorldTicking ? this.pwt$worldTicker : null) {
++        try (final org.dreeam.leaf.async.world.ParallelWorldTicker ticker = parallelWorldTicking ? this.pwt$worldTicker : null) {
 +        for (ServerLevel level : ticker == null ? this.getAllLevels() : ticker.levelsToTick()) {
              level.hasPhysicsEvent = org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length > 0; // Paper - BlockPhysicsEvent
              level.hasEntityMoveEvent = io.papermc.paper.event.entity.EntityMoveEvent.getHandlerList().getRegisteredListeners().length > 0; // Paper - Add EntityMoveEvent
              level.hasRidableMoveEvent = org.purpurmc.purpur.event.entity.RidableMoveEvent.getHandlerList().getRegisteredListeners().length > 0; // Purpur - Ridables
              level.updateLagCompensationTick(); // Paper - lag compensation
 -            net.minecraft.world.level.block.entity.HopperBlockEntity.skipHopperEvents = level.paperConfig().hopper.disableMoveEvent || org.bukkit.event.inventory.InventoryMoveItemEvent.getHandlerList().getRegisteredListeners().length == 0; // Paper - Perf: Optimize Hoppers
-+            final boolean skipHopperEvents = level.paperConfig().hopper.disableMoveEvent || org.bukkit.event.inventory.InventoryMoveItemEvent.getHandlerList().getRegisteredListeners().length == 0; // Paper - Perf: Optimize Hoppers // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-+            net.minecraft.world.level.block.entity.HopperBlockEntity.skipHopperEvents = skipHopperEvents; // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
++            final boolean skipHopperEvents = level.paperConfig().hopper.disableMoveEvent || org.bukkit.event.inventory.InventoryMoveItemEvent.getHandlerList().getRegisteredListeners().length == 0; // Paper - Perf: Optimize Hoppers // Leaf - SparklyPaper: Parallel world ticking
++            net.minecraft.world.level.block.entity.HopperBlockEntity.skipHopperEvents = skipHopperEvents; // Leaf - SparklyPaper: Parallel world ticking
              profiler.push(() -> level + " " + level.dimension().identifier());
              profiler.push("tick");
  
@@ -597,20 +707,20 @@ index 3107836391702720725ee7d872c9f2534de89935..93c45526f50b018be866322e48ee9714
 +        if (parallelWorldTicking) {
 +            this.pwt$worldTicker.finishTick();
 +        }
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
  
          profiler.popPush("connection");
          this.tickConnection();
-@@ -1989,6 +2061,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1989,6 +2062,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          Map<ResourceKey<Level>, ServerLevel> oldLevels = this.levels;
          Map<ResourceKey<Level>, ServerLevel> newLevels = Maps.newLinkedHashMap(oldLevels);
          newLevels.remove(level.dimension());
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) level.tickExecutor.shutdown(); // Leaf - SparklyPaper - parallel world ticking (We remove it in here instead of ServerLevel.close() because ServerLevel.close() is never called!)
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) level.tickExecutor.shutdown(); // Leaf - SparklyPaper: Parallel world ticking - World unload does not call ServerLevel.close()
          this.levels = Collections.unmodifiableMap(newLevels);
      }
      // CraftBukkit end
 diff --git a/net/minecraft/server/PlayerAdvancements.java b/net/minecraft/server/PlayerAdvancements.java
-index 288f2654f53585e948e4f9a0f0e06c14a0df228a..677f96cfa17c308f2f06130d0105b4883f430493 100644
+index 288f2654f53585e948e4f9a0f0e06c14a0df228a..7060133527f0b8d0f376b348667d08be4d365aa2 100644
 --- a/net/minecraft/server/PlayerAdvancements.java
 +++ b/net/minecraft/server/PlayerAdvancements.java
 @@ -54,7 +54,7 @@ public class PlayerAdvancements {
@@ -618,7 +728,7 @@ index 288f2654f53585e948e4f9a0f0e06c14a0df228a..677f96cfa17c308f2f06130d0105b488
      private final Map<AdvancementHolder, AdvancementProgress> progress = new LinkedHashMap<>();
      private final Set<AdvancementHolder> visible = new HashSet<>();
 -    private final Set<AdvancementHolder> progressChanged = new HashSet<>();
-+    private final Set<AdvancementHolder> progressChanged = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? java.util.concurrent.ConcurrentHashMap.newKeySet() : new HashSet<>(); // Leaf - SparklyPaper - parallel world ticking
++    private final Set<AdvancementHolder> progressChanged = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? java.util.concurrent.ConcurrentHashMap.newKeySet() : new HashSet<>(); // Leaf - SparklyPaper: Parallel world ticking
      private final Set<AdvancementNode> rootsToUpdate = new HashSet<>();
      private ServerPlayer player;
      private @Nullable AdvancementHolder lastSelectedTab;
@@ -626,7 +736,7 @@ index 288f2654f53585e948e4f9a0f0e06c14a0df228a..677f96cfa17c308f2f06130d0105b488
      }
  
      public void flushDirty(final ServerPlayer player, final boolean showAdvancements) {
-+        final boolean isConcurrent = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled; // Leaf - SparklyPaper - parallel world ticking
++        final boolean isConcurrent = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled; // Leaf - SparklyPaper: Parallel world ticking
          if (this.isFirstPacket || !this.rootsToUpdate.isEmpty() || !this.progressChanged.isEmpty()) {
              Map<Identifier, AdvancementProgress> progress = new HashMap<>();
              Set<AdvancementNode> added = new java.util.TreeSet<>(java.util.Comparator.comparing(node -> node.holder().id().toString())); // Paper - Changed from HashSet to TreeSet ordered alphabetically.
@@ -635,53 +745,76 @@ index 288f2654f53585e948e4f9a0f0e06c14a0df228a..677f96cfa17c308f2f06130d0105b488
              this.rootsToUpdate.clear();
  
 -            for (AdvancementHolder holder : this.progressChanged) {
-+                // Leaf start - SparklyPaper - parallel world ticking
+-                if (this.visible.contains(holder)) {
+-                    progress.put(holder.id(), this.progress.get(holder));
++            // Leaf start - SparklyPaper: Parallel world ticking
 +            if (!this.progressChanged.isEmpty()) {
 +                Set<AdvancementHolder> toProcess = isConcurrent ? new HashSet<>(this.progressChanged) : this.progressChanged;
 +
 +                for (AdvancementHolder holder : toProcess) {
-                 if (this.visible.contains(holder)) {
-                     progress.put(holder.id(), this.progress.get(holder));
++                    if (this.visible.contains(holder)) {
++                        progress.put(holder.id(), this.progress.get(holder));
++                    }
                  }
-             }
+-            }
  
 -            this.progressChanged.clear();
 +                if (isConcurrent) {
-+                    this.progressChanged.removeAll(toProcess); // Remove processed items from concurrent set
++                    this.progressChanged.removeAll(toProcess);
 +                } else {
 +                    this.progressChanged.clear();
 +                }
 +            }
-+            // Leaf end - SparklyPaper - parallel world ticking
++            // Leaf end - SparklyPaper: Parallel world ticking
              if (!progress.isEmpty() || !added.isEmpty() || !removed.isEmpty()) {
                  List<ClientboundUpdateAdvancementsPacket.PositionedAdvancement> convertedAdded = added.stream()
                      .map(ClientboundUpdateAdvancementsPacket.PositionedAdvancement::fromNode)
+diff --git a/net/minecraft/server/commands/ForceLoadCommand.java b/net/minecraft/server/commands/ForceLoadCommand.java
+index 9184d989efd2e57f5db59352438b0a4cbb752f8c..1d23687e977599390a339d64c3e8be2dea28a891 100644
+--- a/net/minecraft/server/commands/ForceLoadCommand.java
++++ b/net/minecraft/server/commands/ForceLoadCommand.java
+@@ -182,9 +182,14 @@ public class ForceLoadCommand {
+             ServerLevel level = source.getLevel();
+             ResourceKey<Level> dimension = level.dimension();
+ 
++            // Leaf start - SparklyPaper: Parallel world ticking
++            final java.util.BitSet added = add && chunkCount > 1 && level.getChunkSource().pwt$isForeignWorldThread()
++                ? level.getChunkSource().pwt$addForcedTickets(minChunkX, minChunkZ, maxChunkX, maxChunkZ) : null;
++            int index = 0;
+             for (int x = minChunkX; x <= maxChunkX; x++) {
+                 for (int z = minChunkZ; z <= maxChunkZ; z++) {
+-                    tracker.track(new ChunkPos(x, z), level.setChunkForced(x, z, add));
++                    tracker.track(new ChunkPos(x, z), added == null ? level.setChunkForced(x, z, add) : added.get(index++));
++                    // Leaf end - SparklyPaper: Parallel world ticking
+                 }
+             }
+ 
 diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
-index a67a31e67227c596db6df4f174ab23f45f0c327f..876746e3ed3a4829338ce9676bf79f2544271388 100644
+index a67a31e67227c596db6df4f174ab23f45f0c327f..83050773199cf4992978c0e4f4f9e3d6b7039e8e 100644
 --- a/net/minecraft/server/dedicated/DedicatedServer.java
 +++ b/net/minecraft/server/dedicated/DedicatedServer.java
 @@ -261,6 +261,12 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
          org.purpurmc.purpur.PurpurConfig.registerCommands();
          // Purpur end - Purpur config files
          org.dreeam.leaf.command.LeafCommands.registerCommands(this); // Leaf - Leaf commands
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
 +            serverLevelTickingSemaphore = new java.util.concurrent.Semaphore(org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.threads);
 +            DedicatedServer.LOGGER.info("Using {} permits for parallel world ticking", serverLevelTickingSemaphore.availablePermits());
 +        }
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
          com.destroystokyo.paper.VersionHistoryManager.INSTANCE.getClass(); // Paper - load version history now
  
          // Gale start - Pufferfish - SIMD support
 diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
-index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..3edb43de4025a4784efc48673cfe36a2d573b55d 100644
+index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..fa31a3aae412d4f43f4467d8402a83a875c34981 100644
 --- a/net/minecraft/server/level/ServerChunkCache.java
 +++ b/net/minecraft/server/level/ServerChunkCache.java
-@@ -106,7 +106,29 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+@@ -106,7 +106,43 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
          this.chunkHoldersToBroadcast.remove(chunkHolder.vanillaChunkHolder);
      }
  
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    public static final class CrossWorldChunkLoadException extends IllegalStateException {
 +        private CrossWorldChunkLoadException(final ServerLevel level, final int x, final int z) {
 +            super("Cannot synchronously load chunk (" + x + ", " + z + ") in " + level.dimension() + " from another world tick thread");
@@ -690,8 +823,22 @@ index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..3edb43de4025a4784efc48673cfe36a2
 +
 +    public boolean pwt$isForeignWorldThread() {
 +        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) return false;
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++        final ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
 +        return thread != null && thread.currentTickingServerLevel != this.level;
++    }
++
++    public boolean pwt$addTicketIfLoaded(final int x, final int z, final org.bukkit.plugin.@Nullable Plugin plugin) {
++        final boolean added = this.level.moonrise$getChunkTaskScheduler().chunkHolderManager.pwt$addTicketIfLoaded(
++            x, z, plugin == null ? TicketType.FORCED : TicketType.PLUGIN_TICKET, plugin
++        );
++        if (added) this.ticketStorage.setDirty();
++        return added;
++    }
++
++    public java.util.BitSet pwt$addForcedTickets(final int minX, final int minZ, final int maxX, final int maxZ) {
++        final java.util.BitSet added = this.level.moonrise$getChunkTaskScheduler().chunkHolderManager.pwt$addForcedTickets(minX, minZ, maxX, maxZ);
++        if (!added.isEmpty()) this.ticketStorage.setDirty();
++        return added;
 +    }
 +
 +    public void pwt$checkSyncLoad(final int chunkX, final int chunkZ) {
@@ -700,34 +847,34 @@ index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..3edb43de4025a4784efc48673cfe36a2
 +            throw new CrossWorldChunkLoadException(this.level, chunkX, chunkZ);
 +        }
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
 +
      private ChunkAccess syncLoad(final int chunkX, final int chunkZ, final ChunkStatus toStatus) {
-+        this.pwt$checkSyncLoad(chunkX, chunkZ); // Leaf - SparklyPaper - parallel world ticking
++        this.pwt$checkSyncLoad(chunkX, chunkZ); // Leaf - SparklyPaper: Parallel world ticking
          final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler chunkTaskScheduler = ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getChunkTaskScheduler();
          final CompletableFuture<ChunkAccess> completable = new CompletableFuture<>();
          chunkTaskScheduler.scheduleChunkLoad(
-@@ -122,6 +144,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+@@ -122,6 +158,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
          }
  
          if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, chunkX, chunkZ)) {
-+            if (toStatus == ChunkStatus.FULL && !completable.isDone()) chunkTaskScheduler.chunkHolderManager.pwt$requireFullUpdate(chunkX, chunkZ); // Leaf - SparklyPaper - parallel world ticking
++            if (toStatus == ChunkStatus.FULL && !completable.isDone()) chunkTaskScheduler.chunkHolderManager.pwt$requireFullUpdate(chunkX, chunkZ); // Leaf - SparklyPaper: Parallel world ticking
              ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.pushChunkWait(this.level, chunkX, chunkZ);
              this.mainThreadProcessor.managedBlock(completable::isDone);
              ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.popChunkWait();
-@@ -359,6 +382,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+@@ -359,6 +396,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
                                                                        final boolean create) {
          if (ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(this.level, chunkX, chunkZ)) {
              final CompletableFuture<ChunkResult<ChunkAccess>> ret = this.getChunkFutureInternal(chunkX, chunkZ, toStatus, create, true);
-+            if (toStatus == ChunkStatus.FULL && !ret.isDone()) this.level.moonrise$getChunkTaskScheduler().chunkHolderManager.pwt$requireFullUpdate(chunkX, chunkZ); // Leaf - SparklyPaper - parallel world ticking
++            if (toStatus == ChunkStatus.FULL && !ret.isDone()) this.level.moonrise$getChunkTaskScheduler().chunkHolderManager.pwt$requireFullUpdate(chunkX, chunkZ); // Leaf - SparklyPaper: Parallel world ticking
              this.mainThreadProcessor.managedBlock(ret::isDone);
              return ret;
          } else {
-@@ -900,6 +924,26 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+@@ -900,6 +938,26 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
              super.doRunTask(task);
          }
  
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        private boolean pwt$midTick;
 +
 +        public boolean pwt$pollMidTick() {
@@ -745,13 +892,13 @@ index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..3edb43de4025a4784efc48673cfe36a2
 +        public boolean pwt$deferFullUpdates() {
 +            return this.pwt$midTick && !this.shouldRunAllTasks();
 +        }
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
 +
          @Override
          protected boolean pollTask() {
              if (ServerChunkCache.this.runDistanceManagerUpdates()) {
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fad9b906f1ba1dbdb705f91b7ee68813af26cb92 100644
+index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..e81a039221b8dc76ab0ba8814d6f683551f00e16 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -197,7 +197,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
@@ -759,15 +906,15 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fad9b906f1ba1dbdb705f91b7ee68813
      private final MinecraftServer server;
      public final io.papermc.paper.world.saveddata.PaperLevelOverrides serverLevelData; // Paper - type
 -    private final EntityTickList entityTickList = new EntityTickList();
-+    private final EntityTickList entityTickList = new EntityTickList(this); // Leaf - SparklyPaper - parallel world ticking
++    private final EntityTickList entityTickList = new EntityTickList(this); // Leaf - SparklyPaper: Parallel world ticking
      private final ServerWaypointManager waypointManager;
      private EnvironmentAttributeSystem environmentAttributes;
      // Paper - rewrite chunk system
-@@ -223,6 +223,63 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -223,6 +223,65 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private final StructureCheck structureCheck;
      private final boolean tickTime;
      private final LevelDebugSynchronizers debugSynchronizers = new LevelDebugSynchronizers(this);
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    public final java.util.concurrent.ExecutorService tickExecutor;
 +    public long pwt$nextMidTick = System.nanoTime();
 +    private java.util.ArrayDeque<PwtChunkCompletion> pwt$chunkCompletions;
@@ -777,6 +924,8 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fad9b906f1ba1dbdb705f91b7ee68813
 +        default boolean pwt$canCompleteInline() {
 +            return false;
 +        }
++
++        default void pwt$discard() {}
 +    }
 +
 +    public interface PwtChunkCompletion {
@@ -823,19 +972,19 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fad9b906f1ba1dbdb705f91b7ee68813
 +        }
 +        return true;
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
  
      // CraftBukkit start
      private final ResourceKey<LevelStem> typeKey;
-@@ -322,6 +379,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -322,6 +381,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private final ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.ChunkDataController chunkDataController;
      private final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler chunkTaskScheduler;
      private long lastMidTickFailure;
-+    public long pwt$lastTickNanos; // Leaf - SparklyPaper - parallel world ticking - Submit heaviest worlds first when worlds exceed PWT threads
++    public long pwt$lastTickNanos; // Leaf - SparklyPaper: Parallel world ticking - Submit the heaviest worlds first
      private long tickedBlocksOrFluids;
      private final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers = new ca.spottedleaf.moonrise.common.misc.NearbyPlayers((ServerLevel)(Object)this);
      private static final LevelChunk[] EMPTY_LEVEL_CHUNKS = new LevelChunk[0];
-@@ -458,17 +516,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -458,17 +518,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  onEachLoad.accept(chunk);
              }
              if (loadedChunks.incrementAndGet() == requiredChunks) {
@@ -850,15 +999,15 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fad9b906f1ba1dbdb705f91b7ee68813
 -                        chunkHolderManager.removeTicketAtLevel(ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.CHUNK_LOAD, chunkPos, ticketLevel, holderIdentifier);
 -                    }
 -                }
-+                this.pwt$completeChunkBatch(onLoad, ret, ticketLevel, holderIdentifier); // Leaf - SparklyPaper - parallel world ticking
++                this.pwt$completeChunkBatch(onLoad, ret, ticketLevel, holderIdentifier); // Leaf - SparklyPaper: Parallel world ticking
              }
          };
  
-@@ -481,6 +529,26 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -481,6 +531,26 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          }
      }
  
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    private void pwt$completeChunkBatch(final java.util.function.Consumer<List<ChunkAccess>> onLoad, final List<ChunkAccess> chunks,
 +                                        final int ticketLevel, final Long holderIdentifier) {
 +        if (onLoad instanceof PwtChunkCallback<?> && ca.spottedleaf.moonrise.common.util.TickThread.isServerLevelTickThread()) {
@@ -870,63 +1019,63 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fad9b906f1ba1dbdb705f91b7ee68813
 +                this.chunkTaskScheduler.chunkHolderManager.pwt$acceptChunkCallback(onLoad, java.util.Collections.unmodifiableList(chunks));
 +            }
 +        } finally {
-+            final var manager = this.moonrise$getChunkTaskScheduler().chunkHolderManager;
++            final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkHolderManager manager = this.moonrise$getChunkTaskScheduler().chunkHolderManager;
 +            for (int i = 0, len = chunks.size(); i < len; ++i) {
 +                manager.removeTicketAtLevel(ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.CHUNK_LOAD, chunks.get(i).getPos(), ticketLevel, holderIdentifier);
 +            }
 +        }
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
 +
      @Override
      public final ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.ViewDistanceHolder moonrise$getViewDistanceHolder() {
          return this.viewDistanceHolder;
-@@ -781,6 +849,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -781,6 +851,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          this.chunkDataController = new ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.ChunkDataController((ServerLevel)(Object)this, this.chunkTaskScheduler);
          // Paper end - rewrite chunk system
          this.getCraftServer().addWorld(this.getWorld()); // CraftBukkit
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
 +            this.tickExecutor = java.util.concurrent.Executors.newSingleThreadExecutor(new org.dreeam.leaf.async.world.SparklyPaperServerLevelTickExecutorThreadFactory(getWorld().getName()));
 +        } else {
 +            this.tickExecutor = null;
 +        }
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
      }
  
      // Paper start
-@@ -1728,6 +1803,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1728,6 +1805,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      }
  
      private void addPlayer(final ServerPlayer player) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot add player off-main"); // Leaf - SparklyPaper - parallel world ticking (async is no longer safe; schedule on main; additional concurrency issues logs)
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot add player off-main"); // Leaf - SparklyPaper: Parallel world ticking
          Entity existing = this.getEntity(player.getUUID());
          if (existing != null) {
              LOGGER.warn("Force-added player with duplicate UUID {}", player.getUUID());
-@@ -1740,7 +1816,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1740,7 +1818,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      // CraftBukkit start
      private boolean addEntity(final Entity entity, final org.bukkit.event.entity.CreatureSpawnEvent.@Nullable SpawnReason spawnReason) {
 -        org.spigotmc.AsyncCatcher.catchOp("entity add"); // Spigot
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
-+            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot add entity off-main"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
++            ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, "Cannot add entity off-main"); // Leaf - SparklyPaper: Parallel world ticking
 +        } else {
 +            org.spigotmc.AsyncCatcher.catchOp("entity add"); // Spigot
 +        }
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
          entity.generation = false; // Paper - Don't fire sync event during generation; Reset flag if it was added during a ServerLevel generation process
          // Paper start - extra debug info
          if (entity.valid) {
 diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
-index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..0757553b2603a945f3652e5fffc32238ecaa113d 100644
+index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..ca4d379efdcb6d4d55aa351b17a4046e7d7d2677 100644
 --- a/net/minecraft/server/level/ServerPlayer.java
 +++ b/net/minecraft/server/level/ServerPlayer.java
 @@ -483,6 +483,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      }
      // Paper end - rewrite chunk system
  
-+    public boolean hasTickedAtLeastOnceInNewWorld = false; // Leaf - SparklyPaper - parallel world ticking (fixes bug in DreamResourceReset where the inventory is opened AFTER the player has changed worlds, if you click with the quick tp torch in a chest, because the inventory is opened AFTER the player has teleported)
++    public boolean hasTickedAtLeastOnceInNewWorld = false; // Leaf - SparklyPaper: Parallel world ticking - Wait for the first player tick after login or respawn before opening a menu
 +
      public ServerPlayer(final MinecraftServer server, final ServerLevel level, final GameProfile gameProfile, final ClientInformation clientInformation) {
          super(level, gameProfile);
@@ -935,64 +1084,130 @@ index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..0757553b2603a945f3652e5fffc32238
  
      @Override
      public void tick() {
-+        hasTickedAtLeastOnceInNewWorld = true; // Leaf - SparklyPaper - parallel world ticking (see: PARALLEL_NOTES.md - Opening an inventory after a world switch)
++        hasTickedAtLeastOnceInNewWorld = true; // Leaf - SparklyPaper: Parallel world ticking
          // CraftBukkit start
          if (this.joining) {
              this.joining = false;
-@@ -1641,6 +1644,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -1586,6 +1589,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         this.level().removePlayerImmediately(this, Entity.RemovalReason.CHANGED_DIMENSION);
+         if (!this.wonGame) {
+             this.wonGame = true;
++            if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.worldSchedulerEnabled()) this.getBukkitEntity().taskScheduler.setPlayerDetached(true); // Leaf - SparklyPaper: Parallel world ticking
+             this.connection.send(new ClientboundGameEventPacket(ClientboundGameEventPacket.WIN_GAME, 0.0F));
+             this.seenCredits = true;
+         }
+@@ -1611,6 +1615,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         org.bukkit.Location enter = this.getBukkitEntity().getLocation();
+         PositionMoveRotation absolutePosition = PositionMoveRotation.calculateAbsolute(PositionMoveRotation.of(this), PositionMoveRotation.of(transition), transition.relatives());
+         org.bukkit.Location exit = org.bukkit.craftbukkit.util.CraftLocation.toBukkit(absolutePosition.position(), newLevel, absolutePosition.yRot(), absolutePosition.xRot());
++        final org.dreeam.leaf.async.world.ParallelPortal.TeleportGuard portalGuard = org.dreeam.leaf.async.world.ParallelPortal.beforeTeleport(this, transition); // Leaf - SparklyPaper: Parallel world ticking
+         final org.bukkit.event.player.PlayerTeleportEvent tpEvent;
+         // Paper start - gateway-specific teleport event
+         if (this.portalProcess != null && this.portalProcess.isSamePortal(((net.minecraft.world.level.block.EndGatewayBlock) net.minecraft.world.level.block.Blocks.END_GATEWAY)) && this.level().getBlockEntity(this.portalProcess.getEntryPosition()) instanceof net.minecraft.world.level.block.entity.TheEndGatewayBlockEntity theEndGatewayBlockEntity) {
+@@ -1621,7 +1626,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         // Paper end - gateway-specific teleport event
+         org.bukkit.Bukkit.getServer().getPluginManager().callEvent(tpEvent);
+         org.bukkit.Location newExit = tpEvent.getTo();
+-        if (tpEvent.isCancelled()) {
++        if (tpEvent.isCancelled() || portalGuard != null && portalGuard.isStale(this)) { // Leaf - SparklyPaper: Parallel world ticking
+             return null;
+         }
+         if (!newExit.equals(exit)) {
+@@ -1635,12 +1640,14 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+ 
+         if (newLevel.dimension() == lastDimension) {
+             this.connection.internalTeleport(PositionMoveRotation.of(transition), transition.relatives()); // CraftBukkit
++            if (portalGuard != null && !this.isRemoved()) portalGuard.onSuccess(); // Leaf - SparklyPaper: Parallel world ticking
+             this.connection.resetPosition();
+             transition.postTeleportTransition().onTransition(this);
+             if (org.dreeam.leaf.config.modules.fixes.MCBugFix.mc270656) this.resetImpulseImpactIfNeeded(true); // Leaf - Fix MC-270656
              return this;
          }
  
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureOnlyTickThread("Cannot change dimension of a player off-main, from world[" + oldLevel.getWorld().getName() + "] to world[" + newLevel.getWorld().getName() + "]"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureOnlyTickThread("Cannot change dimension of a player off-main, from world[" + oldLevel.getWorld().getName() + "] to world[" + newLevel.getWorld().getName() + "]"); // Leaf - SparklyPaper: Parallel world ticking
          this.isChangingDimension = true;
          LevelData levelData = newLevel.getLevelData();
          this.connection.restartClientLoadTimerAfterRespawn(); // Paper - reset client world load status on cross-dimension teleport
-@@ -1986,6 +1990,12 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -1944,6 +1951,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         if (provider == null) {
              return OptionalInt.empty();
-         } else {
-             // CraftBukkit start
-+            // Leaf start - SparklyPaper - parallel world ticking (see: PARALLEL_NOTES.md - Opening an inventory after a world switch)
-+            if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && !hasTickedAtLeastOnceInNewWorld) {
-+                MinecraftServer.LOGGER.warn("Ignoring request to open container {} because we haven't ticked in the current world yet!", menu, new Throwable());
+         }
++        // Leaf start - SparklyPaper: Parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && !this.hasTickedAtLeastOnceInNewWorld) {
++            return OptionalInt.empty();
++        }
++        // Leaf end - SparklyPaper: Parallel world ticking
+ 
+         if (false && this.containerMenu != this.inventoryMenu) { // CraftBukkit - SPIGOT-6552: Handle inventory closing in CraftEventFactory#callInventoryOpenEventWithTitle(...)
+             this.closeContainer();
+@@ -1959,9 +1971,30 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+             boolean cancelled = false;
+             // Paper start - Add titleOverride to InventoryOpenEvent
+             final com.mojang.datafixers.util.Pair<net.kyori.adventure.text.Component, AbstractContainerMenu> result = org.bukkit.craftbukkit.event.CraftEventFactory.callInventoryOpenEventWithTitle(this, menu, cancelled);
++            // Leaf start - SparklyPaper: Parallel world ticking
++            // A merchant provider never owns the ender chest that a listener may have opened instead.
++            if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && result.getSecond() == null && this.containerMenu != this.inventoryMenu
++                && menu instanceof net.minecraft.world.inventory.MerchantMenu && provider instanceof net.minecraft.world.SimpleMenuProvider) {
 +                return OptionalInt.empty();
 +            }
-+            // Leaf end - SparklyPaper - parallel world ticking (see: PARALLEL_NOTES.md - Opening an inventory after a world switch)
-             this.containerMenu = menu; // Moved up
-             if (!this.isImmobile()) {
-                 this.connection.send(new ClientboundOpenScreenPacket(menu.containerId, menu.getType(), java.util.Objects.requireNonNullElseGet(title, menu::getTitle))); // Paper - Add titleOverride to InventoryOpenEven
-@@ -2080,6 +2090,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
++            // Leaf end - SparklyPaper: Parallel world ticking
+             menu = result.getSecond();
+             title = io.papermc.paper.adventure.PaperAdventure.asVanilla(result.getFirst());
+             // Paper end - Add titleOverride to InventoryOpenEvent
++            // Leaf start - SparklyPaper: Parallel world ticking
++            // An open listener may have respawned the player after Paper registered the viewer.
++            if (menu != null && org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && !this.hasTickedAtLeastOnceInNewWorld) {
++                if (menu instanceof net.minecraft.world.inventory.MerchantMenu trade) {
++                    trade.pwt$rollbackOpen(this);
++                } else if (this.containerMenu == this.inventoryMenu) {
++                    menu.transferTo(this.inventoryMenu, this.getBukkitEntity());
++                } else {
++                    // The replacement menu already owns its top and the shared player inventory.
++                    ((org.bukkit.craftbukkit.inventory.CraftInventory) menu.getBukkitView().getTopInventory()).getInventory().onClose(this.getBukkitEntity());
++                }
++                menu = null;
++            }
++            // Leaf end - SparklyPaper: Parallel world ticking
+             if (menu == null && !cancelled) { // Let pre-cancelled events fall through
+                 // SPIGOT-5263 - close chest if cancelled
+                 if (provider instanceof Container container) {
+@@ -2080,6 +2113,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      }
      @Override
      public void closeContainer(org.bukkit.event.inventory.InventoryCloseEvent.Reason reason) {
-+        org.dreeam.leaf.async.world.ParallelTickDiagnostics.logContainerClose(this); // Leaf - SparklyPaper - parallel world ticking
++        org.dreeam.leaf.async.world.ParallelTickDiagnostics.logContainerClose(this); // Leaf - SparklyPaper: Parallel world ticking
          org.bukkit.craftbukkit.event.CraftEventFactory.handleInventoryCloseEvent(this, reason); // CraftBukkit
          // Paper end - Inventory close reason
          this.connection.send(new ClientboundContainerClosePacket(this.containerMenu.containerId));
+@@ -2308,6 +2342,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+ 
+     public void restoreFrom(final ServerPlayer oldPlayer, final boolean restoreAll) {
++        // Leaf start - SparklyPaper: Parallel world ticking
++        if (oldPlayer.portalProcess != null && oldPlayer.portalProcess.isParallelTeleportPending()) {
++            oldPlayer.portalProcess.confirmParallelAsHandled();
++        }
++        // Leaf end - SparklyPaper: Parallel world ticking
+         this.wardenSpawnTracker = oldPlayer.wardenSpawnTracker;
+         this.chatSession = oldPlayer.chatSession;
+         this.gameMode.setGameModeForPlayer(oldPlayer.gameMode.getGameModeForPlayer(), oldPlayer.gameMode.getPreviousGameModeForPlayer());
 diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
-index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..a6c08b9cf9fb271bc2f62a03f205640ff2f29ecd 100644
+index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..8aebc8988cb85e47135653ed20d9c1ad45c35947 100644
 --- a/net/minecraft/server/players/PlayerList.java
 +++ b/net/minecraft/server/players/PlayerList.java
-@@ -117,6 +117,7 @@ public abstract class PlayerList {
-     private final MinecraftServer server;
-     private final List<ServerPlayer> players = new java.util.concurrent.CopyOnWriteArrayList(); // CraftBukkit - ArrayList -> CopyOnWriteArrayList: Iterator safety
-     private final Map<UUID, ServerPlayer> playersByUUID = Maps.newHashMap();
-+    private @Nullable Set<ServerPlayer> pwt$respawning; // Leaf - SparklyPaper - parallel world ticking
-     private final ServerPlayer[][] sendAllPlayerInfoBuckets = new ServerPlayer[SEND_PLAYER_INFO_INTERVAL][]; // Gale - Purpur - spread out sending all player info
-     private final Map<NameAndId, PermissionLevel> playerPermissions = Maps.newHashMap();
-     private final UserBanList bans;
-@@ -160,6 +161,7 @@ public abstract class PlayerList {
+@@ -160,6 +160,7 @@ public abstract class PlayerList {
      abstract public void loadAndSaveFiles(); // Paper - fix converting txt to json file; moved from DedicatedPlayerList constructor
  
      public void placeNewPlayer(final Connection connection, final ServerPlayer player, final CommonListenerCookie cookie) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureOnlyTickThread("Cannot place new player off-main"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureOnlyTickThread("Cannot place new player off-main"); // Leaf - SparklyPaper: Parallel world ticking
          player.isRealPlayer = true; // Paper
          player.loginTime = System.currentTimeMillis(); // Paper - Replace OfflinePlayer#getLastPlayed
          NameAndId gameProfile = player.nameAndId();
-@@ -618,10 +620,38 @@ public abstract class PlayerList {
+@@ -618,10 +619,37 @@ public abstract class PlayerList {
  
      // Paper start - respawn event
      public ServerPlayer respawn(final ServerPlayer serverPlayer, final boolean keepAllPlayerData, final Entity.RemovalReason removalReason, final org.bukkit.event.player.PlayerRespawnEvent.RespawnReason respawnReason) {
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
 +            return this.respawnInternal(serverPlayer, keepAllPlayerData, removalReason, respawnReason);
 +        }
@@ -1000,14 +1215,13 @@ index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..a6c08b9cf9fb271bc2f62a03f205640f
 +        if (Thread.currentThread() != this.server.getRunningThread()) {
 +            throw new IllegalStateException("Cannot respawn a player synchronously off the main server thread");
 +        }
-+        if (this.pwt$respawning == null) this.pwt$respawning = Sets.newIdentityHashSet();
-+        if (!this.pwt$canRespawn(serverPlayer) || !this.pwt$respawning.add(serverPlayer)) {
-+            return serverPlayer;
-+        }
++        if (!this.pwt$canRespawn(serverPlayer)) return serverPlayer;
++        final org.bukkit.craftbukkit.entity.CraftPlayer player = serverPlayer.getBukkitEntity();
++        if (!player.pwt$beginRespawn()) return serverPlayer;
 +        try {
 +            return this.respawnInternal(serverPlayer, keepAllPlayerData, removalReason, respawnReason);
 +        } finally {
-+            this.pwt$respawning.remove(serverPlayer);
++            player.pwt$endRespawn();
 +        }
 +    }
 +
@@ -1018,42 +1232,50 @@ index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..a6c08b9cf9fb271bc2f62a03f205640f
 +    }
 +
 +    private ServerPlayer respawnInternal(final ServerPlayer serverPlayer, final boolean keepAllPlayerData, final Entity.RemovalReason removalReason, final org.bukkit.event.player.PlayerRespawnEvent.RespawnReason respawnReason) {
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
          ServerPlayer.RespawnResult result = serverPlayer.findRespawnPositionAndUseSpawnBlock0(!keepAllPlayerData, TeleportTransition.DO_NOTHING, respawnReason);
          if (result == null) { // disconnected player during the respawn event
              return serverPlayer;
          }
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && !this.pwt$canRespawn(serverPlayer)) return serverPlayer; // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && !this.pwt$canRespawn(serverPlayer)) return serverPlayer; // Leaf - SparklyPaper: Parallel world ticking
          TeleportTransition respawnInfo = result.transition();
          Level fromLevel = serverPlayer.level();
          // Paper end - respawn event
-@@ -631,6 +661,7 @@ public abstract class PlayerList {
+@@ -631,6 +659,7 @@ public abstract class PlayerList {
          serverPlayer.level().removePlayerImmediately(serverPlayer, removalReason);
          ServerLevel level = respawnInfo.newLevel();
          ServerPlayer player = serverPlayer; // Paper - TODO - recreate instance
-+        player.hasTickedAtLeastOnceInNewWorld = false; // Leaf - SparklyPaper - parallel world ticking (see: PARALLEL_NOTES.md - Opening an inventory after a world switch)
++        player.hasTickedAtLeastOnceInNewWorld = false; // Leaf - SparklyPaper: Parallel world ticking
          player.connection = serverPlayer.connection;
          player.restoreFrom(serverPlayer, keepAllPlayerData);
          player.setId(serverPlayer.getId());
+@@ -677,6 +706,7 @@ public abstract class PlayerList {
+         player.sendPostEffects();
+         this.sendLevelInfo(player, level);
+         this.sendPlayerPermissionLevel(player);
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.worldSchedulerEnabled()) player.getBukkitEntity().taskScheduler.setPlayerDetached(false); // Leaf - SparklyPaper: Parallel world ticking
+         level.addRespawnedPlayer(player);
+         this.players.add(player);
+         this.playersByName.put(player.getScoreboardName().toLowerCase(java.util.Locale.ROOT), player); // Paper
 diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
-index b9748a392c9f76e61a1b673085b4dd74c007c70d..6774051521794990278d5ef5cf6b3dab05d3337e 100644
+index b9748a392c9f76e61a1b673085b4dd74c007c70d..de8c99e50e7b083b31639daa832a8d3a64d6e63c 100644
 --- a/net/minecraft/server/waypoints/ServerWaypointManager.java
 +++ b/net/minecraft/server/waypoints/ServerWaypointManager.java
 @@ -22,13 +22,17 @@ public class ServerWaypointManager implements WaypointManager<WaypointTransmitte
      // Paper start - optimize ServerWaypointManager with locator bar disabled
      public boolean locatorBarEnabled; // Avoid a gamerule lookup for each player
  
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    private final net.minecraft.server.level.ServerLevel level;
      public ServerWaypointManager(net.minecraft.server.level.ServerLevel serverLevel) {
          this.locatorBarEnabled = serverLevel.getGameRules().get(GameRules.LOCATOR_BAR);
-+        this.level = serverLevel; // Leaf - SparklyPaper - parallel world ticking
++        this.level = serverLevel; // Leaf - SparklyPaper: Parallel world ticking
      }
      // Paper end - optimize ServerWaypointManager with locator bar disabled
  
      @Override
      public void trackWaypoint(final WaypointTransmitter waypoint) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot track waypoints off-main"); // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot track waypoints off-main"); // Leaf - SparklyPaper: Parallel world ticking
          this.waypoints.add(waypoint);
  
          if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
@@ -1061,7 +1283,7 @@ index b9748a392c9f76e61a1b673085b4dd74c007c70d..6774051521794990278d5ef5cf6b3dab
      @Override
      public void updateWaypoint(final WaypointTransmitter waypoint) {
          if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot update waypoints off-main"); // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot update waypoints off-main"); // Leaf - SparklyPaper: Parallel world ticking
          if (this.waypoints.contains(waypoint)) {
              Map<ServerPlayer, WaypointTransmitter.Connection> playerConnection = Tables.transpose(this.connections).row(waypoint);
              SetView<ServerPlayer> potentialPlayers = Sets.difference(this.players, playerConnection.keySet());
@@ -1069,14 +1291,14 @@ index b9748a392c9f76e61a1b673085b4dd74c007c70d..6774051521794990278d5ef5cf6b3dab
  
      @Override
      public void untrackWaypoint(final WaypointTransmitter waypoint) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot untrack waypoints off-main"); // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot untrack waypoints off-main"); // Leaf - SparklyPaper: Parallel world ticking
          this.connections.column(waypoint).forEach((player, connection) -> connection.disconnect());
          Tables.transpose(this.connections).row(waypoint).clear();
          this.waypoints.remove(waypoint);
      }
  
      public void addPlayer(final ServerPlayer player) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot add player to waypoints off-main"); // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot add player to waypoints off-main"); // Leaf - SparklyPaper: Parallel world ticking
          this.players.add(player);
  
          if (this.locatorBarEnabled) { // Paper - optimize ServerWaypointManager with locator bar disabled
@@ -1084,7 +1306,7 @@ index b9748a392c9f76e61a1b673085b4dd74c007c70d..6774051521794990278d5ef5cf6b3dab
  
      public void updatePlayer(final ServerPlayer player) {
          if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot update player for waypoints off-main"); // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot update player for waypoints off-main"); // Leaf - SparklyPaper: Parallel world ticking
          Map<WaypointTransmitter, WaypointTransmitter.Connection> waypointConnections = this.connections.row(player);
          SetView<WaypointTransmitter> potentialWaypoints = Sets.difference(this.waypoints, waypointConnections.keySet());
  
@@ -1092,7 +1314,7 @@ index b9748a392c9f76e61a1b673085b4dd74c007c70d..6774051521794990278d5ef5cf6b3dab
      }
  
      public void removePlayer(final ServerPlayer player) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot remove player from waypoints off-main"); // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot remove player from waypoints off-main"); // Leaf - SparklyPaper: Parallel world ticking
          this.connections.row(player).values().removeIf(connection -> {
              connection.disconnect();
              return true;
@@ -1100,18 +1322,18 @@ index b9748a392c9f76e61a1b673085b4dd74c007c70d..6774051521794990278d5ef5cf6b3dab
      }
  
      public void breakAllConnections() {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot break all waypoint connections off-main"); // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot break all waypoint connections off-main"); // Leaf - SparklyPaper: Parallel world ticking
          this.connections.values().forEach(WaypointTransmitter.Connection::disconnect);
          this.connections.clear();
      }
  
      public void remakeConnections(final WaypointTransmitter waypoint) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) { ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot remake waypoint connections off-main"); } // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) { ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, "Cannot remake waypoint connections off-main"); } // Leaf - SparklyPaper: Parallel world ticking
          if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
          for (ServerPlayer player : this.players) {
              this.createConnection(player, waypoint);
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
-index faa5f5910cad539dd636d131e6b50c1a08c55b3e..9384c295bc163343605d492fe6ebf0f05ac2cbd3 100644
+index faa5f5910cad539dd636d131e6b50c1a08c55b3e..4b772800ebe4c5cb6e286640b5b54ea9e69ab20a 100644
 --- a/net/minecraft/world/entity/Entity.java
 +++ b/net/minecraft/world/entity/Entity.java
 @@ -3771,7 +3771,7 @@ public abstract class Entity
@@ -1119,56 +1341,119 @@ index faa5f5910cad539dd636d131e6b50c1a08c55b3e..9384c295bc163343605d492fe6ebf0f0
                      profiler.push("portal");
                      this.setPortalCooldown();
 -                    TeleportTransition teleportTransition = this.portalProcess.getPortalDestination(level, this);
-+                    TeleportTransition teleportTransition = org.dreeam.leaf.async.world.ParallelPortal.destinationOrSchedule(this, level); // Leaf - SparklyPaper - parallel world ticking
++                    TeleportTransition teleportTransition = org.dreeam.leaf.async.world.ParallelPortal.destinationOrSchedule(this, level); // Leaf - SparklyPaper: Parallel world ticking
                      if (teleportTransition != null) {
                          this.teleportToPortalDestination(level, teleportTransition);
                      }
-@@ -4380,6 +4380,7 @@ public abstract class Entity
+@@ -4303,6 +4303,7 @@ public abstract class Entity
+             Vec3 velocity = absolutePosition.deltaMovement(); // Paper
+             org.bukkit.Location to = org.bukkit.craftbukkit.util.CraftLocation.toBukkit(absolutePosition.position(), transition.newLevel(), absolutePosition.yRot(), absolutePosition.xRot());
+             // Paper start - gateway-specific teleport event
++            final org.dreeam.leaf.async.world.ParallelPortal.TeleportGuard portalGuard = org.dreeam.leaf.async.world.ParallelPortal.beforeTeleport(this, transition); // Leaf - SparklyPaper: Parallel world ticking
+             final org.bukkit.event.entity.EntityTeleportEvent teleEvent;
+             if (this.portalProcess != null && this.portalProcess.isSamePortal(((net.minecraft.world.level.block.EndGatewayBlock) Blocks.END_GATEWAY)) && this.level.getBlockEntity(this.portalProcess.getEntryPosition()) instanceof net.minecraft.world.level.block.entity.TheEndGatewayBlockEntity theEndGatewayBlockEntity) {
+                 teleEvent = new com.destroystokyo.paper.event.entity.EntityTeleportEndGatewayEvent(this.getBukkitEntity(), this.getBukkitEntity().getLocation(), to, new org.bukkit.craftbukkit.block.CraftEndGateway(to.getWorld(), theEndGatewayBlockEntity, true));
+@@ -4311,7 +4312,7 @@ public abstract class Entity
+                 teleEvent = org.bukkit.craftbukkit.event.CraftEventFactory.callEntityTeleportEvent(this, to);
+             }
+             // Paper end - gateway-specific teleport event
+-            if (teleEvent.isCancelled() || teleEvent.getTo() == null) {
++            if (teleEvent.isCancelled() || teleEvent.getTo() == null || portalGuard != null && portalGuard.isStale(this)) { // Leaf - SparklyPaper: Parallel world ticking
+                 return null;
+             }
+             if (!to.equals(teleEvent.getTo())) {
+@@ -4345,7 +4346,7 @@ public abstract class Entity
+                     transition = transition.withChangedLocation(to).withRelatives(Set.of()).withVelocity(velocity);
+                 }
+             }
+-            if (this.isRemoved()) {
++            if (this.isRemoved() || portalGuard != null && portalGuard.isStale(this)) { // Leaf - SparklyPaper: Parallel world ticking
+                 return null;
+             }
+             // Paper end - Call EntityPortalExitEvent
+@@ -4356,20 +4357,22 @@ public abstract class Entity
+                 this.stopRiding();
+             }
+ 
+-            return otherDimension ? this.teleportCrossDimension(serverLevel, newLevel, transition) : this.teleportSameDimension(serverLevel, transition);
++            return otherDimension ? this.teleportCrossDimension(serverLevel, newLevel, transition, portalGuard) : this.teleportSameDimension(serverLevel, transition, portalGuard); // Leaf - SparklyPaper: Parallel world ticking
+         } else {
+             return null;
+         }
      }
  
-     private @Nullable Entity teleportCrossDimension(final ServerLevel oldLevel, final ServerLevel newLevel, final TeleportTransition transition) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(newLevel, "Cannot teleport entity to another world off-main, from world[" + oldLevel.getWorld().getName() + "] to world[" + newLevel.getWorld().getName() + "]"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
+-    private Entity teleportSameDimension(final ServerLevel level, final TeleportTransition transition) {
++    private @Nullable Entity teleportSameDimension(final ServerLevel level, final TeleportTransition transition, final org.dreeam.leaf.async.world.ParallelPortal.@Nullable TeleportGuard portalGuard) { // Leaf - SparklyPaper: Parallel world ticking
+         for (Entity passenger : this.getPassengers()) {
+             passenger.teleport(this.calculatePassengerTransition(transition, passenger));
++            if (portalGuard != null && portalGuard.isStale(this)) return null; // Leaf - SparklyPaper: Parallel world ticking
+         }
+ 
+         ProfilerFiller profiler = Profiler.get();
+         profiler.push("teleportSameDimension");
+         this.teleportSetPosition(PositionMoveRotation.of(transition), transition.relatives());
++        if (portalGuard != null) portalGuard.onSuccess(); // Leaf - SparklyPaper: Parallel world ticking
+         if (!transition.asPassenger()) {
+             this.sendTeleportTransitionToPlayers(level, transition);
+         }
+@@ -4379,13 +4382,17 @@ public abstract class Entity
+         return this;
+     }
+ 
+-    private @Nullable Entity teleportCrossDimension(final ServerLevel oldLevel, final ServerLevel newLevel, final TeleportTransition transition) {
++    private @Nullable Entity teleportCrossDimension(final ServerLevel oldLevel, final ServerLevel newLevel, final TeleportTransition transition, final org.dreeam.leaf.async.world.ParallelPortal.@Nullable TeleportGuard portalGuard) { // Leaf - SparklyPaper: Parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(newLevel, "Cannot teleport entity to another world off-main, from world[" + oldLevel.getWorld().getName() + "] to world[" + newLevel.getWorld().getName() + "]"); // Leaf - SparklyPaper: Parallel world ticking
          List<Entity> oldPassengers = this.getPassengers();
          List<Entity> newPassengers = new ArrayList<>(oldPassengers.size());
          this.ejectPassengers();
++        if (portalGuard != null && portalGuard.isStale(this)) return null; // Leaf - SparklyPaper: Parallel world ticking
+ 
++        // Once a passenger has crossed, abandoning the vehicle would split the group.
+         for (Entity passenger : oldPassengers) {
+             Entity newPassenger = passenger.teleport(this.calculatePassengerTransition(transition, passenger));
++            if (portalGuard != null && (this.isRemoved() || this.level() != oldLevel)) return null; // Leaf - SparklyPaper: Parallel world ticking
+             if (newPassenger != null) {
+                 newPassengers.add(newPassenger);
+             }
 diff --git a/net/minecraft/world/entity/PortalProcessor.java b/net/minecraft/world/entity/PortalProcessor.java
-index 7ec15f3d3a770e1e9e2fbac29dd38e947bb07091..9ce6f8823d477b73147644dd87e21ce968978823 100644
+index 7ec15f3d3a770e1e9e2fbac29dd38e947bb07091..fb95e40924dd401963fd32a8cdd9ee881db1b374 100644
 --- a/net/minecraft/world/entity/PortalProcessor.java
 +++ b/net/minecraft/world/entity/PortalProcessor.java
-@@ -11,6 +11,10 @@ public class PortalProcessor {
+@@ -11,6 +11,11 @@ public class PortalProcessor {
      private BlockPos entryPosition;
      private int portalTime;
      private boolean insidePortalThisTick;
-+    // Leaf start - SparklyPaper - parallel world ticking - prevent clearing portal process
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    private ParallelPendingTeleportState pendingTeleport = ParallelPendingTeleportState.INACTIVE;
 +    private int parallelTeleportId;
-+    // Leaf end - SparklyPaper - parallel world ticking - prevent clearing portal process
++    public @Nullable TeleportTransition parallelDestination;
++    // Leaf end - SparklyPaper: Parallel world ticking
  
      public PortalProcessor(final Portal portal, final BlockPos portalEntryPosition) {
          this.portal = portal;
-@@ -19,6 +23,7 @@ public class PortalProcessor {
+@@ -19,6 +24,7 @@ public class PortalProcessor {
      }
  
      public boolean processPortalTeleportation(final ServerLevel serverLevel, final Entity entity, final boolean allowedToTeleport) {
-+        if (this.isParallelTeleportScheduled()) return false; // Leaf - SparklyPaper - parallel world ticking - prevent clearing portal process
++        if (this.isParallelTeleportScheduled()) return false; // Leaf - SparklyPaper: Parallel world ticking
          if (!this.insidePortalThisTick) {
              this.decayTick();
              return false;
-@@ -41,7 +46,7 @@ public class PortalProcessor {
+@@ -41,7 +47,7 @@ public class PortalProcessor {
      }
  
      public boolean hasExpired() {
 -        return this.portalTime <= 0;
-+        return !this.isParallelTeleportScheduled() && this.portalTime <= 0; // Leaf - SparklyPaper - parallel world ticking - prevent clearing portal process
++        return !this.isParallelTeleportScheduled() && this.portalTime <= 0; // Leaf - SparklyPaper: Parallel world ticking
      }
  
      public BlockPos getEntryPosition() {
-@@ -67,4 +72,41 @@ public class PortalProcessor {
+@@ -67,4 +73,42 @@ public class PortalProcessor {
      public boolean isSamePortal(final Portal portal) {
          return this.portal == portal;
      }
 +
-+    // Leaf start - SparklyPaper - parallel world ticking - prevent clearing portal process
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    public boolean isParallelTeleportPending() {
 +        return this.pendingTeleport == ParallelPendingTeleportState.PENDING;
 +    }
@@ -1187,6 +1472,7 @@ index 7ec15f3d3a770e1e9e2fbac29dd38e947bb07091..9ce6f8823d477b73147644dd87e21ce9
 +
 +    public void setParallelAsScheduled() {
 +        ++this.parallelTeleportId;
++        this.parallelDestination = null;
 +        this.pendingTeleport = ParallelPendingTeleportState.PENDING;
 +    }
 +
@@ -1203,21 +1489,22 @@ index 7ec15f3d3a770e1e9e2fbac29dd38e947bb07091..9ce6f8823d477b73147644dd87e21ce9
 +        PENDING,
 +        CANCELLED
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking - prevent clearing portal process
++    // Leaf end - SparklyPaper: Parallel world ticking
  }
 diff --git a/net/minecraft/world/entity/ai/behavior/GoToPotentialJobSite.java b/net/minecraft/world/entity/ai/behavior/GoToPotentialJobSite.java
-index ba61762e09ace201173999b3984046f930ccfe57..7a37b5ca2d177925085ed574df4db6ddb6161d03 100644
+index ba61762e09ace201173999b3984046f930ccfe57..dc12158dec2a02fda28630c4a420887bec7ce02c 100644
 --- a/net/minecraft/world/entity/ai/behavior/GoToPotentialJobSite.java
 +++ b/net/minecraft/world/entity/ai/behavior/GoToPotentialJobSite.java
-@@ -45,14 +45,30 @@ public class GoToPotentialJobSite extends Behavior<Villager> {
+@@ -45,14 +45,31 @@ public class GoToPotentialJobSite extends Behavior<Villager> {
              BlockPos pos = globalPos.pos();
              ServerLevel serverLevel = level.getServer().getLevel(globalPos.dimension());
              if (serverLevel != null) {
 -                PoiManager manager = serverLevel.getPoiManager();
 -                if (manager.exists(pos, p -> true)) {
 -                    manager.release(pos);
-+                // Leaf start - SparklyPaper - parallel world ticking
-+                if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
++                // Leaf start - SparklyPaper: Parallel world ticking
++                if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
++                    && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(serverLevel)) {
 +                    serverLevel.moonrise$getChunkTaskScheduler().scheduleChunkTask(
 +                        pos.getX() >> 4, pos.getZ() >> 4, () -> releasePoi(serverLevel, pos), ca.spottedleaf.concurrentutil.util.Priority.BLOCKING
 +                    );
@@ -1230,26 +1517,26 @@ index ba61762e09ace201173999b3984046f930ccfe57..7a37b5ca2d177925085ed574df4db6dd
                  }
 -
 -                level.debugSynchronizers().updatePoi(pos);
-+                // Leaf end - SparklyPaper - parallel world ticking
++                // Leaf end - SparklyPaper: Parallel world ticking
              }
          });
          body.getBrain().eraseMemory(MemoryModuleType.POTENTIAL_JOB_SITE);
      }
 +
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    private static void releasePoi(final ServerLevel serverLevel, final BlockPos pos) {
 +        PoiManager manager = serverLevel.getPoiManager();
 +        if (manager.exists(pos, p -> true)) {
 +            manager.release(pos);
 +        }
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
  }
 diff --git a/net/minecraft/world/entity/npc/villager/Villager.java b/net/minecraft/world/entity/npc/villager/Villager.java
-index 5cf9b3caa7b06b947f5314b0eab2d8ed1b180d32..e914614f43f24a9c8ea9422be76e0ec677b766be 100644
+index 5cf9b3caa7b06b947f5314b0eab2d8ed1b180d32..7894b49d30a511b07cc2796bf19dbd4536159d52 100644
 --- a/net/minecraft/world/entity/npc/villager/Villager.java
 +++ b/net/minecraft/world/entity/npc/villager/Villager.java
-@@ -796,18 +796,32 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
+@@ -796,18 +796,42 @@ public class Villager extends AbstractVillager implements VillagerDataHolder, Re
              this.brain.getMemory(memoryType).ifPresent(memory -> {
                  ServerLevel poiLevel = server.getLevel(memory.dimension());
                  if (poiLevel != null) {
@@ -1259,21 +1546,31 @@ index 5cf9b3caa7b06b947f5314b0eab2d8ed1b180d32..e914614f43f24a9c8ea9422be76e0ec6
 -                    if (type.isPresent() && poiTypePredicate.test(this, type.get())) {
 -                        poiManager.release(memory.pos());
 -                        poiLevel.debugSynchronizers().updatePoi(memory.pos());
-+                    // Leaf start - SparklyPaper - parallel world ticking
-+                    if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
-+                        poiLevel.moonrise$getChunkTaskScheduler().scheduleChunkTask(
-+                            0, 0, () -> this.releasePoi(poiLevel, memory, memoryType), ca.spottedleaf.concurrentutil.util.Priority.BLOCKING
-+                        );
-+                    } else {
++                    // Leaf start - SparklyPaper: Parallel world ticking
++                    if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
++                        || ca.spottedleaf.moonrise.common.util.TickThread.isTickThreadFor(poiLevel)) {
 +                        this.releasePoi(poiLevel, memory, memoryType);
++                    } else if (memoryType == MemoryModuleType.JOB_SITE) {
++                        // Only the main thread owns both worlds, and POI tickets have no owner to check after a job change.
++                        final Holder<VillagerProfession> profession = this.getVillagerData().profession();
++                        server.scheduleOnMain(() -> {
++                            if (server.getLevel(memory.dimension()) == poiLevel && this.getVillagerData().profession() == profession) {
++                                this.releasePoi(poiLevel, memory, memoryType);
++                            }
++                        });
++                    } else {
++                        poiLevel.moonrise$getChunkTaskScheduler().scheduleChunkTask(
++                            memory.pos().getX() >> 4, memory.pos().getZ() >> 4,
++                            () -> this.releasePoi(poiLevel, memory, memoryType), ca.spottedleaf.concurrentutil.util.Priority.BLOCKING
++                        );
                      }
-+                    // Leaf end - SparklyPaper - parallel world ticking
++                    // Leaf end - SparklyPaper: Parallel world ticking
                  }
              });
          }
      }
  
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    private void releasePoi(final ServerLevel poiLevel, final GlobalPos memory, final MemoryModuleType<GlobalPos> memoryType) {
 +        PoiManager poiManager = poiLevel.getPoiManager();
 +        Optional<Holder<PoiType>> type = poiManager.getType(memory.pos());
@@ -1283,20 +1580,20 @@ index 5cf9b3caa7b06b947f5314b0eab2d8ed1b180d32..e914614f43f24a9c8ea9422be76e0ec6
 +            poiLevel.debugSynchronizers().updatePoi(memory.pos());
 +        }
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
 +
      @Override
      public boolean canBreed() {
          return this.level().purpurConfig.villagerCanBreed && this.foodLevel + this.countFoodPointsInInventory() >= 12 && !this.isSleeping() && this.getAge() == 0; // Purpur - Configurable villager breeding
 diff --git a/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java b/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java
-index 14d4d52c86fa014be034e22deafab68c0eaaacb7..ae5b8fa9a06d498c56cbcf4cb56bda46785af3a4 100644
+index 14d4d52c86fa014be034e22deafab68c0eaaacb7..0c0cf40d31c199a1a22ef98b7b302c00185a4535 100644
 --- a/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java
 +++ b/net/minecraft/world/entity/projectile/throwableitemprojectile/ThrownEnderpearl.java
 @@ -104,15 +104,17 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
                  Vec3 teleportPos = this.oldPosition();
                  if (owner instanceof ServerPlayer player) {
                      if (player.connection.isAcceptingMessages()) {
-+                        // Leaf start - SparklyPaper - parallel world ticking - handling for pearl teleportation cross-dimension
++                        // Leaf start - SparklyPaper: Parallel world ticking
 +                        java.util.function.Predicate<ServerPlayer> teleportPlayerCrossDimensionTask = taskPlayer -> {
                          // CraftBukkit start
                          // Store pre teleportation position as the teleport has been moved up.
@@ -1312,7 +1609,7 @@ index 14d4d52c86fa014be034e22deafab68c0eaaacb7..ae5b8fa9a06d498c56cbcf4cb56bda46
                          }
                          // CraftBukkit end
                          if (this.random.nextFloat() < level.purpurConfig.enderPearlEndermiteChance && level.isSpawningMonsters() && level.getLevelData().getDifficulty() != Difficulty.PEACEFUL) { // Purpur - Configurable Ender Pearl RNG
-@@ -136,10 +138,19 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
+@@ -136,10 +138,18 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
                          if (newOwner != null) {
                              newOwner.resetFallDistance();
                              newOwner.resetCurrentImpulseContext();
@@ -1324,32 +1621,118 @@ index 14d4d52c86fa014be034e22deafab68c0eaaacb7..ae5b8fa9a06d498c56cbcf4cb56bda46
 +                        return true;
 +                        };
 +                        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
-+                            player.getBukkitEntity().taskScheduler.schedule((ServerPlayer taskPlayer) -> teleportPlayerCrossDimensionTask.test(taskPlayer), entity -> {
-+                            }, 0);
++                            player.getBukkitEntity().taskScheduler.schedule(deferredPlayerTeleport(player, level, teleportPlayerCrossDimensionTask), null, 0);
 +                        } else if (!teleportPlayerCrossDimensionTask.test(player)) {
 +                            return;
 +                        }
-+                        // Leaf end - SparklyPaper - parallel world ticking - handling for pearl teleportation cross-dimension
++                        // Leaf end - SparklyPaper: Parallel world ticking
                      }
                  } else {
                      Entity newOwner = owner.teleport(
+@@ -163,6 +173,21 @@ public class ThrownEnderpearl extends ThrowableItemProjectile {
+         }
+     }
+ 
++    // Leaf start - SparklyPaper: Parallel world ticking
++    private static java.util.function.Consumer<ServerPlayer> deferredPlayerTeleport(
++        final ServerPlayer player, final ServerLevel level, final java.util.function.Predicate<ServerPlayer> teleport
++    ) {
++        // Paper reuses the player but replaces its combat tracker only when respawning after death.
++        final net.minecraft.world.damagesource.CombatTracker life = player.getCombatTracker();
++        return taskPlayer -> {
++            if (taskPlayer == player && player.getCombatTracker() == life && player.connection.isAcceptingMessages()
++                && !player.connection.connection.handleConnectionDisconnectOnNextTick && isAllowedToTeleportOwner(player, level)) {
++                teleport.test(player);
++            }
++        };
++    }
++    // Leaf end - SparklyPaper: Parallel world ticking
++
+     private static boolean isAllowedToTeleportOwner(final Entity owner, final Level newLevel) {
+         if (owner.level().dimension() == newLevel.dimension()) {
+             return !(owner instanceof LivingEntity livingOwner) ? owner.isAlive() : livingOwner.isAlive() && !livingOwner.isSleeping();
 diff --git a/net/minecraft/world/inventory/AbstractContainerMenu.java b/net/minecraft/world/inventory/AbstractContainerMenu.java
-index 1931bfb7021c75ce32133646da9e7466ff624551..07b8918653a4f6d9c6bc088957b96ba9ef782f3b 100644
+index 1931bfb7021c75ce32133646da9e7466ff624551..e247bbc559592818e72db6f044e2ca755868afff 100644
 --- a/net/minecraft/world/inventory/AbstractContainerMenu.java
 +++ b/net/minecraft/world/inventory/AbstractContainerMenu.java
 @@ -97,8 +97,10 @@ public abstract class AbstractContainerMenu {
  
      public void startOpen() {}
      // CraftBukkit end
-+    public Throwable containerCreationStacktrace; // Leaf - SparklyPaper - parallel world ticking (debugging)
++    public Throwable containerCreationStacktrace; // Leaf - SparklyPaper: Parallel world ticking
  
      protected AbstractContainerMenu(final @Nullable MenuType<?> menuType, final int containerId) {
-+        if (org.dreeam.leaf.async.world.ParallelTickDiagnostics.traceContainers()) this.containerCreationStacktrace = new Throwable(); // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.async.world.ParallelTickDiagnostics.traceContainers()) this.containerCreationStacktrace = new Throwable(); // Leaf - SparklyPaper: Parallel world ticking
          this.menuType = menuType;
          this.containerId = containerId;
      }
+diff --git a/net/minecraft/world/inventory/MerchantContainer.java b/net/minecraft/world/inventory/MerchantContainer.java
+index 7c2ab4868dc5bed6a2e444975ef48c68e9a0b6cf..3d1b9a182956515a8e91b900642b073d143665a7 100644
+--- a/net/minecraft/world/inventory/MerchantContainer.java
++++ b/net/minecraft/world/inventory/MerchantContainer.java
+@@ -30,7 +30,11 @@ public class MerchantContainer implements Container {
+ 
+     public void onClose(org.bukkit.craftbukkit.entity.CraftHumanEntity player) {
+         this.transaction.remove(player);
+-        this.merchant.setTradingPlayer(null); // SPIGOT-4860
++        // Leaf start - SparklyPaper: Parallel world ticking
++        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled || MerchantMenu.pwt$ownsTrade(this.merchant, player.getHandle(), this)) {
++            this.merchant.setTradingPlayer(null); // SPIGOT-4860
++        }
++        // Leaf end - SparklyPaper: Parallel world ticking
+     }
+ 
+     public java.util.List<org.bukkit.entity.HumanEntity> getViewers() {
+diff --git a/net/minecraft/world/inventory/MerchantMenu.java b/net/minecraft/world/inventory/MerchantMenu.java
+index 200f7b44a0677b2df08c0fafc8c15797101614b4..7d1953ffc3e017f75f4fa5e7f890b8bee3ac36e2 100644
+--- a/net/minecraft/world/inventory/MerchantMenu.java
++++ b/net/minecraft/world/inventory/MerchantMenu.java
+@@ -182,10 +182,42 @@ public class MerchantMenu extends AbstractContainerMenu {
+         }
+     }
+ 
++    // Leaf start - SparklyPaper: Parallel world ticking
++    public @org.jspecify.annotations.Nullable Player pwt$getTradingPlayer() {
++        return this.trader.getTradingPlayer();
++    }
++
++    public void pwt$rollbackOpen(final ServerPlayer player) {
++        final org.bukkit.craftbukkit.entity.CraftPlayer viewer = player.getBukkitEntity();
++        if (player.containerMenu == this) {
++            // Reopening the exact view registered it twice, but its payments are still in use.
++            this.tradeContainer.getViewers().remove(viewer);
++            return;
++        }
++        if (player.containerMenu == player.inventoryMenu) {
++            this.transferTo(player.inventoryMenu, viewer);
++        } else {
++            // The replacement already owns the shared player inventory.
++            this.tradeContainer.onClose(viewer);
++        }
++        this.removed(player);
++    }
++
++    public static boolean pwt$ownsTrade(final Merchant merchant, final Player player, final @org.jspecify.annotations.Nullable MerchantContainer closing) {
++        // An open listener can reuse both the player and the merchant in a different window.
++        return merchant.getTradingPlayer() == player
++            && (!(player.containerMenu instanceof MerchantMenu active) || active.trader != merchant || active.tradeContainer == closing);
++    }
++    // Leaf end - SparklyPaper: Parallel world ticking
++
+     @Override
+     public void removed(final Player player) {
+         super.removed(player);
+-        this.trader.setTradingPlayer(null);
++        // Leaf start - SparklyPaper: Parallel world ticking
++        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled || pwt$ownsTrade(this.trader, player, this.tradeContainer)) {
++            this.trader.setTradingPlayer(null);
++        }
++        // Leaf end - SparklyPaper: Parallel world ticking
+         if (!this.trader.isClientSide()) {
+             if (!player.isAlive() || player instanceof ServerPlayer serverPlayer && serverPlayer.hasDisconnected()) {
+                 ItemStack itemStack = this.tradeContainer.removeItemNoUpdate(0);
 diff --git a/net/minecraft/world/item/ItemStack.java b/net/minecraft/world/item/ItemStack.java
-index 4412c3c10b1bf489623cc5ac072febd292757fd1..9f727e9d558c73d978010ae93c0369af2ea2d60e 100644
+index 4412c3c10b1bf489623cc5ac072febd292757fd1..96cc69667318ef23492e021d0b61b1982545a03b 100644
 --- a/net/minecraft/world/item/ItemStack.java
 +++ b/net/minecraft/world/item/ItemStack.java
 @@ -411,8 +411,7 @@ public final class ItemStack implements DataComponentHolder, ItemInstance {
@@ -1358,19 +1741,50 @@ index 4412c3c10b1bf489623cc5ac072febd292757fd1..9f727e9d558c73d978010ae93c0369af
  
 -                treeType = net.minecraft.world.level.block.SaplingBlock.treeType;
 -                net.minecraft.world.level.block.SaplingBlock.treeType = null;
-+                treeType = net.minecraft.world.level.block.SaplingBlock.takeTreeTypeRT(); // Leaf - SparklyPaper - parallel world ticking
++                treeType = net.minecraft.world.level.block.SaplingBlock.takeTreeTypeRT(); // Leaf - SparklyPaper: Parallel world ticking
              }
  
              DataComponentPatch newPatch = this.components.asPatch();
+diff --git a/net/minecraft/world/item/trading/Merchant.java b/net/minecraft/world/item/trading/Merchant.java
+index a1d3b34f2a2431942a47ed28ee973a360055b3a3..ecf7bd8743757e9f18ce4029e56db1f20ce8cbba 100644
+--- a/net/minecraft/world/item/trading/Merchant.java
++++ b/net/minecraft/world/item/trading/Merchant.java
+@@ -37,13 +37,26 @@ public interface Merchant {
+     }
+ 
+     default void openTradingScreen(final Player player, final Component title, final int level) {
++        // Leaf start - SparklyPaper: Parallel world ticking
++        this.pwt$tryOpenTradingScreen(player, title, level);
++    }
++
++    default boolean pwt$tryOpenTradingScreen(final Player player, final Component title, final int level) {
++        // Leaf end - SparklyPaper: Parallel world ticking
+         OptionalInt containerId = player.openMenu(new SimpleMenuProvider((id, inventory, p) -> new MerchantMenu(id, inventory, this), title));
+         if (containerId.isPresent()) {
+             MerchantOffers offers = this.getOffers();
+             if (!offers.isEmpty()) {
+                 player.sendMerchantOffers(containerId.getAsInt(), offers, level, this.getVillagerXp(), this.showProgressBar(), this.canRestock());
+             }
++        // Leaf start - SparklyPaper: Parallel world ticking
++        } else if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
++            && player instanceof net.minecraft.server.level.ServerPlayer && MerchantMenu.pwt$ownsTrade(this, player, null)) {
++            // Villagers reserve the player before openMenu can reject the attempt without creating a menu.
++            this.setTradingPlayer(null);
+         }
++        return containerId.isPresent();
++        // Leaf end - SparklyPaper: Parallel world ticking
+     }
+ 
+     boolean isClientSide();
 diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
-index 54c7a900c2ab8b3b5235d0327074865d6daa3efe..4ebe8a21e9a506fc8cf5e679dca7c4a32b5e8a79 100644
+index 54c7a900c2ab8b3b5235d0327074865d6daa3efe..26b11f865f8b60971778dd295a4175a9928b645c 100644
 --- a/net/minecraft/world/level/Level.java
 +++ b/net/minecraft/world/level/Level.java
 @@ -178,6 +178,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
      // Leaf end - per-world configuration
  
      public final org.purpurmc.purpur.PurpurWorldConfig purpurConfig; // Purpur - Purpur config files
-+    public final io.papermc.paper.redstone.RedstoneWireTurbo turbo; // Leaf - SparklyPaper - parallel world ticking - moved to world
++    public final io.papermc.paper.redstone.RedstoneWireTurbo turbo; // Leaf - SparklyPaper: Parallel world ticking
      public static @Nullable BlockPos lastPhysicsProblem; // Spigot
      public final Map<ServerExplosion.CacheKey, Float> explosionDensityCache = new java.util.HashMap<>(); // Paper - Optimize explosions
      public java.util.ArrayDeque<net.minecraft.world.level.block.RedstoneTorchBlock.Toggle> redstoneUpdateInfos; // Paper - Faster redstone torch rapid clock removal; Move from Map in BlockRedstoneTorch to here
@@ -1378,7 +1792,7 @@ index 54c7a900c2ab8b3b5235d0327074865d6daa3efe..4ebe8a21e9a506fc8cf5e679dca7c4a3
          this.damageSources = new DamageSources(registryAccess);
          this.entityLookup = new ca.spottedleaf.moonrise.patches.chunk_system.level.entity.dfl.DefaultEntityLookup(this); // Paper - rewrite chunk system
          this.chunkPacketBlockController = this.paperConfig().anticheat.antiXray.enabled ? new io.papermc.paper.antixray.ChunkPacketBlockControllerAntiXray(this, executor) : io.papermc.paper.antixray.ChunkPacketBlockController.NO_OPERATION_INSTANCE; // Paper - Anti-Xray
-+        this.turbo = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? new io.papermc.paper.redstone.RedstoneWireTurbo((net.minecraft.world.level.block.RedstoneWireBlock) net.minecraft.world.level.block.Blocks.REDSTONE_WIRE) : null; // Leaf - SparklyPaper - parallel world ticking
++        this.turbo = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? new io.papermc.paper.redstone.RedstoneWireTurbo((net.minecraft.world.level.block.RedstoneWireBlock) net.minecraft.world.level.block.Blocks.REDSTONE_WIRE) : null; // Leaf - SparklyPaper: Parallel world ticking
      }
  
      public int getNextEntityId() {
@@ -1386,7 +1800,7 @@ index 54c7a900c2ab8b3b5235d0327074865d6daa3efe..4ebe8a21e9a506fc8cf5e679dca7c4a3
  
      @Override
      public boolean setBlock(final BlockPos pos, final BlockState blockState, final @Block.UpdateFlags int updateFlags, final int updateLimit) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, pos, "Updating block asynchronously"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, pos, "Updating block asynchronously"); // Leaf - SparklyPaper: Parallel world ticking
          // CraftBukkit start - tree generation
          if (this.captureTreeGeneration) {
              // Paper start - Protect Bedrock and End Portal/Frames from being destroyed
@@ -1394,7 +1808,7 @@ index 54c7a900c2ab8b3b5235d0327074865d6daa3efe..4ebe8a21e9a506fc8cf5e679dca7c4a3
  
      @Override
      public @Nullable BlockEntity getBlockEntity(final BlockPos pos) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThreadOrAsyncThread((ServerLevel) this, "Cannot read world asynchronously"); // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThreadOrAsyncThread((ServerLevel) this, "Cannot read world asynchronously"); // Leaf - SparklyPaper: Parallel world ticking
          // Paper start - Perf: Optimize capturedTileEntities lookup
          net.minecraft.world.level.block.entity.BlockEntity blockEntity;
          if (!this.capturedBlockEntities.isEmpty() && (blockEntity = this.capturedBlockEntities.get(pos)) != null) {
@@ -1402,7 +1816,7 @@ index 54c7a900c2ab8b3b5235d0327074865d6daa3efe..4ebe8a21e9a506fc8cf5e679dca7c4a3
      }
  
      public void setBlockEntity(final BlockEntity blockEntity) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread((ServerLevel) this, "Cannot modify world asynchronously"); // Leaf - SparklyPaper - parallel world ticking
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread((ServerLevel) this, "Cannot modify world asynchronously"); // Leaf - SparklyPaper: Parallel world ticking
          BlockPos pos = blockEntity.getBlockPos();
          if (this.isInValidBounds(pos)) {
              // CraftBukkit start
@@ -1410,12 +1824,12 @@ index 54c7a900c2ab8b3b5235d0327074865d6daa3efe..4ebe8a21e9a506fc8cf5e679dca7c4a3
  
      @Override
      public List<Entity> getEntities(final @Nullable Entity except, final AABB bb, final Predicate<? super Entity> selector) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, bb, "Cannot getEntities asynchronously"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, bb, "Cannot getEntities asynchronously"); // Leaf - SparklyPaper: Parallel world ticking
          Profiler.get().incrementCounter("getEntities");
          // Paper start - rewrite chunk system
          final List<Entity> ret = new java.util.ArrayList<>();
 diff --git a/net/minecraft/world/level/block/MushroomBlock.java b/net/minecraft/world/level/block/MushroomBlock.java
-index c0779cb3c237e4399a53a7e6fc95bb2d88483bca..2bb3a277b90b40ebf9a803dde44eb5eeb20beeb4 100644
+index c0779cb3c237e4399a53a7e6fc95bb2d88483bca..15237d194c07d3caf1a7e632e4644f85dcb362bb 100644
 --- a/net/minecraft/world/level/block/MushroomBlock.java
 +++ b/net/minecraft/world/level/block/MushroomBlock.java
 @@ -83,7 +83,7 @@ public class MushroomBlock extends VegetationBlock implements BonemealableBlock
@@ -1423,12 +1837,12 @@ index c0779cb3c237e4399a53a7e6fc95bb2d88483bca..2bb3a277b90b40ebf9a803dde44eb5ee
  
          level.removeBlock(pos, false);
 -        SaplingBlock.treeType = (this == Blocks.BROWN_MUSHROOM) ? org.bukkit.TreeType.BROWN_MUSHROOM : org.bukkit.TreeType.RED_MUSHROOM; // CraftBukkit
-+        SaplingBlock.setTreeTypeRT((this == Blocks.BROWN_MUSHROOM) ? org.bukkit.TreeType.BROWN_MUSHROOM : org.bukkit.TreeType.RED_MUSHROOM); // CraftBukkit // Leaf - SparklyPaper - parallel world ticking
++        SaplingBlock.setTreeTypeRT((this == Blocks.BROWN_MUSHROOM) ? org.bukkit.TreeType.BROWN_MUSHROOM : org.bukkit.TreeType.RED_MUSHROOM); // CraftBukkit // Leaf - SparklyPaper: Parallel world ticking
          if (feature.get().value().place(level, level.getChunkSource().getGenerator(), random, pos)) {
              return true;
          }
 diff --git a/net/minecraft/world/level/block/NetherFungusBlock.java b/net/minecraft/world/level/block/NetherFungusBlock.java
-index fefb4e7a3bf922be16cf7fb6b70c0689867dd963..ea2023b9f4511d47968521a9b6686f3d2bcfc0ae 100644
+index fefb4e7a3bf922be16cf7fb6b70c0689867dd963..640d081127005dae1fea175c8b18053afeb6d3a2 100644
 --- a/net/minecraft/world/level/block/NetherFungusBlock.java
 +++ b/net/minecraft/world/level/block/NetherFungusBlock.java
 @@ -64,9 +64,9 @@ public class NetherFungusBlock extends VegetationBlock implements BonemealableBl
@@ -1436,30 +1850,30 @@ index fefb4e7a3bf922be16cf7fb6b70c0689867dd963..ea2023b9f4511d47968521a9b6686f3d
              .map((value) -> {
                  if (this == Blocks.WARPED_FUNGUS) {
 -                    SaplingBlock.treeType = org.bukkit.TreeType.WARPED_FUNGUS;
-+                    SaplingBlock.setTreeTypeRT(org.bukkit.TreeType.WARPED_FUNGUS); // Leaf - SparklyPaper - parallel world ticking
++                    SaplingBlock.setTreeTypeRT(org.bukkit.TreeType.WARPED_FUNGUS); // Leaf - SparklyPaper: Parallel world ticking
                  } else if (this == Blocks.CRIMSON_FUNGUS) {
 -                    SaplingBlock.treeType = org.bukkit.TreeType.CRIMSON_FUNGUS;
-+                    SaplingBlock.setTreeTypeRT(org.bukkit.TreeType.CRIMSON_FUNGUS); // Leaf - SparklyPaper - parallel world ticking
++                    SaplingBlock.setTreeTypeRT(org.bukkit.TreeType.CRIMSON_FUNGUS); // Leaf - SparklyPaper: Parallel world ticking
                  }
                  return value;
              })
 diff --git a/net/minecraft/world/level/block/RedstoneWireBlock.java b/net/minecraft/world/level/block/RedstoneWireBlock.java
-index ede64a0afbcdc41e60c3f2f5917c89f09b888433..53fb8c3a4e741a266a7c560c8ad21c347a0e2420 100644
+index ede64a0afbcdc41e60c3f2f5917c89f09b888433..ad36c35e1a27468f15d917b74833fbffcff1d628 100644
 --- a/net/minecraft/world/level/block/RedstoneWireBlock.java
 +++ b/net/minecraft/world/level/block/RedstoneWireBlock.java
 @@ -65,6 +65,16 @@ public class RedstoneWireBlock extends Block {
      private final RedstoneWireEvaluator evaluator = new DefaultRedstoneWireEvaluator(this);
      public boolean shouldSignal = true;
  
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    private final ThreadLocal<Boolean> shouldSignalTL = ThreadLocal.withInitial(() -> true);
 +
 +    private boolean currentShouldSignal() {
 +        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) return this.shouldSignal;
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++        final ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
 +        return thread == null ? this.shouldSignalTL.get() : thread.redstoneShouldSignal;
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
 +
      public RedstoneWireBlock(final BlockBehaviour.Properties properties) {
          super(properties);
@@ -1468,7 +1882,7 @@ index ede64a0afbcdc41e60c3f2f5917c89f09b888433..53fb8c3a4e741a266a7c560c8ad21c34
              if (orientation != null) {
                  source = pos.relative(orientation.getFront().getOpposite());
              }
-+            final var turbo = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? worldIn.turbo : this.turbo; // Leaf - SparklyPaper - parallel world ticking
++            final io.papermc.paper.redstone.RedstoneWireTurbo turbo = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? worldIn.turbo : this.turbo; // Leaf - SparklyPaper: Parallel world ticking
              turbo.updateSurroundingRedstone(worldIn, pos, state, source);
              return;
          }
@@ -1480,7 +1894,7 @@ index ede64a0afbcdc41e60c3f2f5917c89f09b888433..53fb8c3a4e741a266a7c560c8ad21c34
 -        int blockSignal = level.getBestNeighborSignal(pos);
 -        this.shouldSignal = true;
 -        return blockSignal;
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
 +            final boolean previous = this.shouldSignal;
 +            this.shouldSignal = false;
@@ -1490,7 +1904,7 @@ index ede64a0afbcdc41e60c3f2f5917c89f09b888433..53fb8c3a4e741a266a7c560c8ad21c34
 +                this.shouldSignal = previous;
 +            }
 +        }
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++        final ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
 +        if (thread != null) {
 +            final boolean previous = thread.redstoneShouldSignal;
 +            thread.redstoneShouldSignal = false;
@@ -1507,7 +1921,7 @@ index ede64a0afbcdc41e60c3f2f5917c89f09b888433..53fb8c3a4e741a266a7c560c8ad21c34
 +        } finally {
 +            this.shouldSignalTL.set(previous);
 +        }
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
      }
  
      private void checkCornerChangeAt(final Level level, final BlockPos pos) {
@@ -1516,13 +1930,13 @@ index ede64a0afbcdc41e60c3f2f5917c89f09b888433..53fb8c3a4e741a266a7c560c8ad21c34
      @Override
      protected int getDirectSignal(final BlockState state, final BlockGetter level, final BlockPos pos, final Direction direction) {
 -        return !this.shouldSignal ? Redstone.SIGNAL_MIN : state.getSignal(level, pos, direction);
-+        return !this.currentShouldSignal() ? Redstone.SIGNAL_MIN : state.getSignal(level, pos, direction); // Leaf - SparklyPaper - parallel world ticking
++        return !this.currentShouldSignal() ? Redstone.SIGNAL_MIN : state.getSignal(level, pos, direction); // Leaf - SparklyPaper: Parallel world ticking
      }
  
      @Override
      protected int getSignal(final BlockState state, final BlockGetter level, final BlockPos pos, final Direction direction) {
 -        if (this.shouldSignal && direction != Direction.DOWN) {
-+        if (this.currentShouldSignal() && direction != Direction.DOWN) { // Leaf - SparklyPaper - parallel world ticking
++        if (this.currentShouldSignal() && direction != Direction.DOWN) { // Leaf - SparklyPaper: Parallel world ticking
              int power = this.ownSignal(state, level, pos);
              if (power == 0) {
                  return Redstone.SIGNAL_MIN;
@@ -1531,26 +1945,26 @@ index ede64a0afbcdc41e60c3f2f5917c89f09b888433..53fb8c3a4e741a266a7c560c8ad21c34
      @Override
      protected boolean isSignalSource(final BlockState state) {
 -        return this.shouldSignal;
-+        return this.currentShouldSignal(); // Leaf - SparklyPaper - parallel world ticking
++        return this.currentShouldSignal(); // Leaf - SparklyPaper: Parallel world ticking
      }
  
      public static int getColorForPower(final int power) {
 diff --git a/net/minecraft/world/level/block/SaplingBlock.java b/net/minecraft/world/level/block/SaplingBlock.java
-index 5564a54f23aab158b9506325953ec70cab55c961..186a3cd744dfda0ef45389e27d22f3044436be35 100644
+index 5564a54f23aab158b9506325953ec70cab55c961..08f1d78184ad462c53f613fbeff3aeab8737d08c 100644
 --- a/net/minecraft/world/level/block/SaplingBlock.java
 +++ b/net/minecraft/world/level/block/SaplingBlock.java
 @@ -23,6 +23,34 @@ public class SaplingBlock extends VegetationBlock implements BonemealableBlock {
      protected final TreeGrower treeGrower;
      public static org.bukkit.@org.jspecify.annotations.Nullable TreeType treeType; // CraftBukkit
  
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    public static org.bukkit.@org.jspecify.annotations.Nullable TreeType getTreeTypeRT() {
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++        final ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
 +        return thread != null ? thread.treeType : treeType;
 +    }
 +
 +    public static void setTreeTypeRT(final org.bukkit.@org.jspecify.annotations.Nullable TreeType value) {
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++        final ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
 +        if (thread != null) {
 +            thread.treeType = value;
 +        } else {
@@ -1559,17 +1973,17 @@ index 5564a54f23aab158b9506325953ec70cab55c961..186a3cd744dfda0ef45389e27d22f304
 +    }
 +
 +    public static org.bukkit.@org.jspecify.annotations.Nullable TreeType takeTreeTypeRT() {
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++        final ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
 +        if (thread != null) {
-+            final var type = thread.treeType;
++            final org.bukkit.TreeType type = thread.treeType;
 +            thread.treeType = null;
 +            return type;
 +        }
-+        final var type = treeType;
++        final org.bukkit.TreeType type = treeType;
 +        treeType = null;
 +        return type;
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
 +
      protected SaplingBlock(final TreeGrower treeGrower, final BlockBehaviour.Properties properties) {
          super(properties);
@@ -1580,177 +1994,24 @@ index 5564a54f23aab158b9506325953ec70cab55c961..186a3cd744dfda0ef45389e27d22f304
  
 -                    treeType = SaplingBlock.treeType;
 -                    SaplingBlock.treeType = null;
-+                    treeType = SaplingBlock.takeTreeTypeRT(); // Leaf - SparklyPaper - parallel world ticking
++                    treeType = SaplingBlock.takeTreeTypeRT(); // Leaf - SparklyPaper: Parallel world ticking
                  }
                  if (!capturedBlockStates.isEmpty()) {
                      org.bukkit.Location location = org.bukkit.craftbukkit.util.CraftLocation.toBukkit(pos, level);
 diff --git a/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java b/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java
-index c2f8479eef826efca3ed2993973b2cfc2c51ed00..7cee09860c74e4f44f11aca6d588ce3430d9102b 100644
+index c2f8479eef826efca3ed2993973b2cfc2c51ed00..125a5a34be03fed0b9e3b79cad16df945ae90b69 100644
 --- a/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java
 +++ b/net/minecraft/world/level/block/entity/BaseContainerBlockEntity.java
 @@ -72,6 +72,7 @@ public abstract class BaseContainerBlockEntity extends BlockEntity implements Co
      protected abstract Component getDefaultName();
  
      public boolean canOpen(final Player player) {
-+        if (!org.dreeam.leaf.async.world.ParallelTickDiagnostics.checkContainerWorld(this, player)) return false; // Leaf - SparklyPaper - parallel world ticking
++        if (!org.dreeam.leaf.async.world.ParallelTickDiagnostics.checkContainerWorld(this, player)) return false; // Leaf - SparklyPaper: Parallel world ticking
          return org.bukkit.craftbukkit.event.CraftEventFactory.callBlockLockCheckEvent(this, this.lockKey, this.getDisplayName(), player); // Paper - Call BlockLockCheckEvent
      }
  
-diff --git a/net/minecraft/world/level/block/entity/BlockEntity.java b/net/minecraft/world/level/block/entity/BlockEntity.java
-index ac74f77f4d8a70ac42c2e1f2b9403cefdc8c6fa5..94ff1ec386f526774a9bbb1aa89364c610631205 100644
---- a/net/minecraft/world/level/block/entity/BlockEntity.java
-+++ b/net/minecraft/world/level/block/entity/BlockEntity.java
-@@ -40,6 +40,21 @@ import org.slf4j.Logger;
- 
- public abstract class BlockEntity implements DebugValueSource, TypedInstance<BlockEntityType<?>> {
-     static boolean ignoreBlockEntityUpdates; // Paper - Perf: Optimize Hoppers
-+    // Leaf start - SparklyPaper - parallel world ticking - per world hopper flags
-+    static boolean shouldIgnoreBlockEntityUpdates() {
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
-+        return thread != null ? thread.ignoreBlockEntityUpdates : ignoreBlockEntityUpdates;
-+    }
-+
-+    static void setIgnoreBlockEntityUpdates(final boolean value) {
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
-+        if (thread != null) {
-+            thread.ignoreBlockEntityUpdates = value;
-+        } else {
-+            ignoreBlockEntityUpdates = value;
-+        }
-+    }
-+    // Leaf end - SparklyPaper - parallel world ticking - per world hopper flags
-     // CraftBukkit start - data containers
-     private static final org.bukkit.craftbukkit.persistence.CraftPersistentDataTypeRegistry DATA_TYPE_REGISTRY = new org.bukkit.craftbukkit.persistence.CraftPersistentDataTypeRegistry();
-     public final org.bukkit.craftbukkit.persistence.CraftPersistentDataContainer persistentDataContainer;
-@@ -211,7 +226,7 @@ public abstract class BlockEntity implements DebugValueSource, TypedInstance<Blo
- 
-     public void setChanged() {
-         if (this.level != null && this.real) { // Paper - don't broadcast for fake block entities
--            if (ignoreBlockEntityUpdates) return; // Paper - Perf: Optimize Hoppers
-+            if (shouldIgnoreBlockEntityUpdates()) return; // Paper - Perf: Optimize Hoppers // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-             setChanged(this.level, this.worldPosition, this.blockState);
-         }
-     }
-diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-index 803e36f33c706d8484739cb21af25b9289dc8808..b65d18ada5219c357683495e6c8fe93370d3f05a 100644
---- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-+++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
-@@ -222,8 +222,43 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
-     private static boolean skipPullModeEventFire;
-     private static boolean skipPushModeEventFire;
- 
-+    // Leaf start - SparklyPaper - parallel world ticking - per world hopper flags
-+    private static boolean shouldSkipHopperEvents() {
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
-+        return thread != null ? thread.skipHopperEvents : skipHopperEvents;
-+    }
-+
-+    private static boolean shouldSkipPullModeEventFire() {
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
-+        return thread != null ? thread.skipPullModeEventFire : skipPullModeEventFire;
-+    }
-+
-+    private static void setSkipPullModeEventFire(final boolean value) {
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
-+        if (thread != null) {
-+            thread.skipPullModeEventFire = value;
-+        } else {
-+            skipPullModeEventFire = value;
-+        }
-+    }
-+
-+    private static boolean shouldSkipPushModeEventFire() {
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
-+        return thread != null ? thread.skipPushModeEventFire : skipPushModeEventFire;
-+    }
-+
-+    private static void setSkipPushModeEventFire(final boolean value) {
-+        final var thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
-+        if (thread != null) {
-+            thread.skipPushModeEventFire = value;
-+        } else {
-+            skipPushModeEventFire = value;
-+        }
-+    }
-+    // Leaf end - SparklyPaper - parallel world ticking - per world hopper flags
-+
-     private static boolean hopperPush(final Level level, final Container destination, final Direction direction, final HopperBlockEntity hopper) {
--        skipPushModeEventFire = skipHopperEvents;
-+        setSkipPushModeEventFire(shouldSkipHopperEvents()); // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-         final long disallowedSlots = callPrepareTransferEvent(level, hopper, destination, true); // Paper - Add PrepareHopperTransferEvent
-         boolean foundItem = false;
-         for (int i = 0; i < hopper.getContainerSize(); ++i) {
-@@ -240,7 +275,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
- 
-                 // We only need to fire the event once to give protection plugins a chance to cancel this event
-                 // Because nothing uses getItem, every event call should end up the same result.
--                if (!skipPushModeEventFire) {
-+                if (!shouldSkipPushModeEventFire()) { // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-                     movedItem = callPushMoveEvent(destination, movedItem, hopper);
-                     if (movedItem == null) { // cancelled
-                         origItemStack.setCount(originalItemCount);
-@@ -275,7 +310,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
-         final int movedItemCount = Math.min(level.spigotConfig.hopperAmount, originalItemCount);
-         movedItem.setCount(movedItemCount);
- 
--        if (!skipPullModeEventFire) {
-+        if (!shouldSkipPullModeEventFire()) { // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-             movedItem = callPullMoveEvent(hopper, container, movedItem);
-             if (movedItem == null) { // cancelled
-                 origItemStack.setCount(originalItemCount);
-@@ -295,9 +330,9 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
-                 origItemStack.setCount(originalItemCount - movedItemCount + remainingItemCount);
-             }
- 
--            ignoreBlockEntityUpdates = true;
-+            setIgnoreBlockEntityUpdates(true); // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-             container.setItem(i, origItemStack);
--            ignoreBlockEntityUpdates = false;
-+            setIgnoreBlockEntityUpdates(false); // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-             container.setChanged();
-             return true;
-         }
-@@ -327,7 +362,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
-         );
-         final boolean result = event.callEvent();
-         if (!event.calledGetItem && !event.calledSetItem) {
--            skipPushModeEventFire = true;
-+            setSkipPushModeEventFire(true); // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-         }
-         if (!result) {
-             applyCooldown(hopper);
-@@ -350,7 +385,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
-         final io.papermc.paper.event.inventory.PaperInventoryMoveItemEvent event = new io.papermc.paper.event.inventory.PaperInventoryMoveItemEvent(sourceInventory, org.bukkit.craftbukkit.inventory.CraftItemStack.asBukkitMirror(itemstack), destination, false);
-         final boolean result = event.callEvent();
-         if (!event.calledGetItem && !event.calledSetItem) {
--            skipPullModeEventFire = true;
-+            setSkipPullModeEventFire(true); // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-         }
-         if (!result) {
-             applyCooldown(hopper);
-@@ -505,7 +540,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
-         Container container = getSourceContainer(level, hopper, blockPos, blockState);
-         if (container != null) {
-             Direction direction = Direction.DOWN;
--            skipPullModeEventFire = skipHopperEvents; // Paper - Perf: Optimize Hoppers
-+            setSkipPullModeEventFire(shouldSkipHopperEvents()); // Paper - Perf: Optimize Hoppers // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-             final long disallowedSlots = callPrepareTransferEvent(level, container, hopper, false); // Paper - Add PrepareHopperTransferEvent
- 
-             for (int slot : getSlots(container, direction)) {
-@@ -611,9 +646,9 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
-                     itemStack = itemStack.split(container.getMaxStackSize());
-                 }
-                 // Spigot end
--                ignoreBlockEntityUpdates = true; // Paper - Perf: Optimize Hoppers
-+                setIgnoreBlockEntityUpdates(true); // Paper - Perf: Optimize Hoppers // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-                 container.setItem(slot, itemStack);
--                ignoreBlockEntityUpdates = false; // Paper - Perf: Optimize Hoppers
-+                setIgnoreBlockEntityUpdates(false); // Paper - Perf: Optimize Hoppers // Leaf - SparklyPaper - parallel world ticking - per world hopper flags
-                 itemStack = leftover; // Paper - Make hoppers respect inventory max stack size
-                 success = true;
-             } else if (canMergeItems(current, itemStack)) {
 diff --git a/net/minecraft/world/level/block/entity/SculkCatalystBlockEntity.java b/net/minecraft/world/level/block/entity/SculkCatalystBlockEntity.java
-index 4dbd9c425e670e6ff31d70803ba35f8a804459a9..6dc800b91a78ca52c264450d7b6489a0f98ba0c1 100644
+index 4dbd9c425e670e6ff31d70803ba35f8a804459a9..2a59c6798eb6a042d71e6d4a10e0985c959a069c 100644
 --- a/net/minecraft/world/level/block/entity/SculkCatalystBlockEntity.java
 +++ b/net/minecraft/world/level/block/entity/SculkCatalystBlockEntity.java
 @@ -43,9 +43,9 @@ public class SculkCatalystBlockEntity extends BlockEntity implements GameEventLi
@@ -1758,15 +2019,15 @@ index 4dbd9c425e670e6ff31d70803ba35f8a804459a9..6dc800b91a78ca52c264450d7b6489a0
  
      public static void serverTick(final Level level, final BlockPos pos, final BlockState state, final SculkCatalystBlockEntity entity) {
 -        org.bukkit.craftbukkit.event.CraftEventFactory.sourceBlockOverride = pos; // CraftBukkit - SPIGOT-7068: Add source block override, not the most elegant way but better than passing down a BlockPos up to five methods deep.
-+        org.bukkit.craftbukkit.event.CraftEventFactory.setSourceBlockOverrideRT(pos); // CraftBukkit - SPIGOT-7068: Add source block override, not the most elegant way but better than passing down a BlockPos up to five methods deep. // Leaf - SparklyPaper - parallel world ticking
++        org.bukkit.craftbukkit.event.CraftEventFactory.setSourceBlockOverrideRT(pos); // CraftBukkit - SPIGOT-7068: Add source block override, not the most elegant way but better than passing down a BlockPos up to five methods deep. // Leaf - SparklyPaper: Parallel world ticking
          entity.catalystListener.getSculkSpreader().updateCursors(level, pos, level.getRandom(), true);
 -        org.bukkit.craftbukkit.event.CraftEventFactory.sourceBlockOverride = null; // CraftBukkit
-+        org.bukkit.craftbukkit.event.CraftEventFactory.setSourceBlockOverrideRT(null); // CraftBukkit // Leaf - SparklyPaper - parallel world ticking
++        org.bukkit.craftbukkit.event.CraftEventFactory.setSourceBlockOverrideRT(null); // CraftBukkit // Leaf - SparklyPaper: Parallel world ticking
      }
  
      @Override
 diff --git a/net/minecraft/world/level/block/grower/TreeGrower.java b/net/minecraft/world/level/block/grower/TreeGrower.java
-index c6ebd031389108a7506232386322ecd706fde84d..63673bb4be403d39c43375bdc4a4ab3f7f3c9c05 100644
+index c6ebd031389108a7506232386322ecd706fde84d..f92d5a1b3d6b4cedb84c3b3d7e5b1b9f7afc9311 100644
 --- a/net/minecraft/world/level/block/grower/TreeGrower.java
 +++ b/net/minecraft/world/level/block/grower/TreeGrower.java
 @@ -234,7 +234,7 @@ public final class TreeGrower {
@@ -1774,31 +2035,31 @@ index c6ebd031389108a7506232386322ecd706fde84d..63673bb4be403d39c43375bdc4a4ab3f
      // CraftBukkit start
      private void setTreeType(Holder<Feature> feature) {
 -        net.minecraft.world.level.block.SaplingBlock.treeType = org.bukkit.craftbukkit.CraftTreeType.fromFeature(feature.unwrapKey().orElseThrow());
-+        net.minecraft.world.level.block.SaplingBlock.setTreeTypeRT(org.bukkit.craftbukkit.CraftTreeType.fromFeature(feature.unwrapKey().orElseThrow())); // Leaf - SparklyPaper - parallel world ticking
++        net.minecraft.world.level.block.SaplingBlock.setTreeTypeRT(org.bukkit.craftbukkit.CraftTreeType.fromFeature(feature.unwrapKey().orElseThrow())); // Leaf - SparklyPaper: Parallel world ticking
      }
      // CraftBukkit end
  }
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 26765fce16cd0f523def5720f957507c607be7c6..abbc80acb7c086c6e1fd2b077cc1182bf623c39d 100644
+index 26765fce16cd0f523def5720f957507c607be7c6..586aa5d0ae82733e312814ad7f96620314d60a74 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -412,6 +412,7 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
  
      @Override
      public @Nullable BlockState setBlockState(final BlockPos pos, final BlockState state, final @Block.UpdateFlags int flags) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, pos, "Updating block asynchronously"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, pos, "Updating block asynchronously"); // Leaf - SparklyPaper: Parallel world ticking
          int y = pos.getY();
          LevelChunkSection section = this.getSection(this.getSectionIndex(y));
          boolean wasEmpty = section.hasOnlyAir();
 diff --git a/net/minecraft/world/level/entity/EntityTickList.java b/net/minecraft/world/level/entity/EntityTickList.java
-index a30409eddfaded878a3ac54bb526fd2e4b887c57..e28f2fa794988a6baf4cb25f0df18ba7217069ea 100644
+index a30409eddfaded878a3ac54bb526fd2e4b887c57..6f4f7ac0373c1235f0e2d905a0a9327a4fde2572 100644
 --- a/net/minecraft/world/level/entity/EntityTickList.java
 +++ b/net/minecraft/world/level/entity/EntityTickList.java
 @@ -11,16 +11,31 @@ import org.jspecify.annotations.Nullable;
  public class EntityTickList {
      private final ca.spottedleaf.moonrise.common.list.IteratorSafeOrderedReferenceSet<net.minecraft.world.entity.Entity> entities = new ca.spottedleaf.moonrise.common.list.IteratorSafeOrderedReferenceSet<>(); // Paper - rewrite chunk system
  
-+    // Leaf start - SparklyPaper - parallel world ticking
++    // Leaf start - SparklyPaper: Parallel world ticking
 +    // Used to track async entity additions/removals/loops
 +    private final net.minecraft.server.level.@Nullable ServerLevel serverLevel;
 +
@@ -1809,20 +2070,20 @@ index a30409eddfaded878a3ac54bb526fd2e4b887c57..e28f2fa794988a6baf4cb25f0df18ba7
 +    public EntityTickList(final net.minecraft.server.level.@Nullable ServerLevel serverLevel) {
 +        this.serverLevel = serverLevel;
 +    }
-+    // Leaf end - SparklyPaper - parallel world ticking
++    // Leaf end - SparklyPaper: Parallel world ticking
 +
      private void ensureActiveIsNotIterated() {
          // Paper - rewrite chunk system
      }
  
      public void add(final Entity entity) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(entity, "Asynchronous entity ticklist addition"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(entity, "Asynchronous entity ticklist addition"); // Leaf - SparklyPaper: Parallel world ticking
          this.ensureActiveIsNotIterated();
          this.entities.add(entity); // Paper - rewrite chunk system
      }
  
      public void remove(final Entity entity) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(entity, "Asynchronous entity ticklist removal"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(entity, "Asynchronous entity ticklist removal"); // Leaf - SparklyPaper: Parallel world ticking
          this.ensureActiveIsNotIterated();
          this.entities.remove(entity); // Paper - rewrite chunk system
      }
@@ -1830,19 +2091,19 @@ index a30409eddfaded878a3ac54bb526fd2e4b887c57..e28f2fa794988a6baf4cb25f0df18ba7
      }
  
      public void forEach(final Consumer<Entity> output) {
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(serverLevel, "Asynchronous entity ticklist iteration"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(serverLevel, "Asynchronous entity ticklist iteration"); // Leaf - SparklyPaper: Parallel world ticking
          // Paper start - rewrite chunk system
          // To ensure nothing weird happens with dimension travelling, do not iterate over new entries...
          // (by dfl iterator() is configured to not iterate over new entries)
 diff --git a/net/minecraft/world/level/saveddata/maps/MapIndex.java b/net/minecraft/world/level/saveddata/maps/MapIndex.java
-index 6b3ce2ded53a7ea46cf7f0cb49043a022f6d9ee7..1fbe92e2ceb26dc8a086e3022b6c887c59161fdd 100644
+index 6b3ce2ded53a7ea46cf7f0cb49043a022f6d9ee7..15fb1e51c05e6d9ad30bbb419318ede3a4048885 100644
 --- a/net/minecraft/world/level/saveddata/maps/MapIndex.java
 +++ b/net/minecraft/world/level/saveddata/maps/MapIndex.java
 @@ -26,6 +26,17 @@ public class MapIndex extends SavedData {
      }
  
      public MapId getNextMapId() {
-+        // Leaf start - SparklyPaper - parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
 +            synchronized (TYPE) {
 +                return this.allocateMapId();
@@ -1852,7 +2113,7 @@ index 6b3ce2ded53a7ea46cf7f0cb49043a022f6d9ee7..1fbe92e2ceb26dc8a086e3022b6c887c
 +    }
 +
 +    private MapId allocateMapId() {
-+        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper: Parallel world ticking
          MapId id = new MapId(++this.lastMapId);
          this.setDirty();
          return id;

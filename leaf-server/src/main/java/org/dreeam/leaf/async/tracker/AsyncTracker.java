@@ -132,14 +132,12 @@ public final class AsyncTracker {
     }
 
     public void onTickEnd() {
-        this.finishPending();
-    }
-
-    // An interrupted wait skips dispatch without turning the interrupt into a server crash.
-    public boolean finishPending() {
-        final Future<TrackerCtx>[] task = this.fut;
+        Future<TrackerCtx>[] task = this.fut;
         this.fut = null;
-        return task == null || handle(task);
+        if (task == null) {
+            return;
+        }
+        handle(task);
     }
 
     public void discardPending() {
@@ -154,29 +152,41 @@ public final class AsyncTracker {
         for (int i = 0; i < submitted; ++i) {
             try {
                 com.google.common.util.concurrent.Uninterruptibles.getUninterruptibly(futures[i]);
-            } catch (final ExecutionException ignored) {
+            } catch (final ExecutionException | CancellationException ignored) {
                 // Do not dispatch tracker results or replace the original failure.
             }
         }
     }
 
-    private static boolean handle(final Future<TrackerCtx>[] futures) {
+    private static TrackerCtx await(final Future<TrackerCtx> future) throws InterruptedException, ExecutionException {
+        for (;;) {
+            try {
+                return future.get();
+            } catch (final InterruptedException interrupted) {
+                if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
+                    throw interrupted;
+                }
+                // Workers already advanced the tracking state; retry this slice without interrupting the next world's semaphore acquire.
+                net.minecraft.server.MinecraftServer.LOGGER.warn("Interrupted while waiting for entity tracking; retrying");
+            }
+        }
+    }
+
+    private static void handle(final Future<TrackerCtx>[] futures) {
         try {
-            TrackerCtx ctx = futures[0].get();
+            TrackerCtx ctx = await(futures[0]);
             @SuppressWarnings("unchecked")
             Object2ObjectOpenHashMap<ServerPlayerConnection, ObjectArrayList<Packet<?>>>[] packets = new Object2ObjectOpenHashMap[futures.length - 1];
             for (int i = 1; i < futures.length; i++) {
-                packets[i - 1] = ctx.join(futures[i].get());
+                packets[i - 1] = ctx.join(await(futures[i]));
             }
             ctx.handle(packets);
-            return true;
         } catch (final Throwable failure) {
             if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
                 drain(futures, futures.length);
-            }
-            if (failure instanceof InterruptedException) {
+            } else if (failure instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
-                return false;
+                return;
             }
             com.google.common.base.Throwables.throwIfUnchecked(failure);
             throw new RuntimeException(failure);
