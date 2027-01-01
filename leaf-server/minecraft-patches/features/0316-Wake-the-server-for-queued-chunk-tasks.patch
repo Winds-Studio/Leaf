@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MrlingXD <90316914+wling-art@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:04:39 +0800
+Subject: [PATCH] Wake the server for queued chunk tasks
+
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+index 9cae30aa0576c49fcdf7020eab0836bcba560daf..24c07648eb8072b755dd3e5182c74372fb79375c 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/NewChunkHolder.java
+@@ -1365,6 +1365,11 @@ public final class NewChunkHolder {
+                 }
+             }
+         }, Priority.HIGHEST);
++        // Leaf start - Wake the server for queued chunk tasks
++        if (status == ChunkStatus.EMPTY) {
++            this.scheduler.world.getServer().leaf$notifyChunkTask();
++        }
++        // Leaf end - Wake the server for queued chunk tasks
+     }
+ 
+     private final Reference2ObjectOpenHashMap<FullChunkStatus, List<Consumer<LevelChunk>>> fullStatusWaiters = new Reference2ObjectOpenHashMap<>();
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkFullTask.java b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkFullTask.java
+index f41b3247df8c3e088f253d40a333fac73cfd54e3..033d543303732a112cb98364a857d63c2b8e04ae 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkFullTask.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/scheduling/task/ChunkFullTask.java
+@@ -110,7 +110,11 @@ public final class ChunkFullTask extends ChunkProgressionTask implements Runnabl
+         if ((boolean)SCHEDULED_HANDLE.getAndSet((ChunkFullTask)this, true)) {
+             throw new IllegalStateException("Cannot double call schedule()");
+         }
+-        this.convertToFullTask.queue();
++        // Leaf start - Wake the server for queued chunk tasks
++        if (this.convertToFullTask.queue()) {
++            this.world.getServer().leaf$notifyChunkTask();
++        }
++        // Leaf end - Wake the server for queued chunk tasks
+     }
+ 
+     @Override
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 417e84ba529a70d751223aa133c54a2f5878bcc9..d99fa97134dbce1cbe279be1deb687c7f2ec260f 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1296,6 +1296,17 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         this.finishMeasuringTaskExecutionTime();
+     }
+ 
++    // Leaf start - Wake the server for queued chunk tasks
++    private volatile @Nullable Thread leaf$chunkWaiter;
++
++    public void leaf$notifyChunkTask() {
++        final Thread waiter = this.leaf$chunkWaiter;
++        if (waiter != null && waiter != Thread.currentThread()) {
++            LockSupport.unpark(waiter);
++        }
++    }
++    // Leaf end - Wake the server for queued chunk tasks
++
+     private void recordTaskExecutionTimeWhileWaiting() {
+         final ProfilerFiller profiler = Profiler.get();
+ 
+@@ -1306,6 +1317,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         final boolean isLoggingEnabled = this.isTickTimeLoggingEnabled();
+         try {
+             final long deadline = this.nextTickTimeNanos;
++            this.leaf$chunkWaiter = this.serverThread; // Leaf - Wake the server for queued chunk tasks
+             for (;;) {
+                 final long start = Util.getNanos();
+                 if (start - deadline >= 0L) {
+@@ -1334,6 +1346,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                 }
+             }
+         } finally {
++            this.leaf$chunkWaiter = null; // Leaf - Wake the server for queued chunk tasks
+             lastTickOversleepTime = (System.nanoTime() - tickOversleepStart) / 1000000L; // Gale - YAPFA - last tick time
+             this.waitingForNextTick = false;
+         }

@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MrlingXD <90316914+wling-art@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:32:27 +0800
+Subject: [PATCH] Batch tickets for rectangular chunk loads
+
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 20ba4134c19e391895182837c725313a36df2050..177f13b576f85cdbde94a51ef9732933f6bbd1dc 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -484,13 +484,22 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+         final int ticketLevel = ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.getTicketLevel(chunkStatus);
+ 
+         final List<ChunkAccess> ret = new ArrayList<>(requiredChunks);
++        // Leaf start - Batch tickets for rectangular chunk loads
++        final boolean batch = requiredChunks > 1 && chunkStatus == ChunkStatus.FULL && onEachLoad == null
++            && !org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled
++            && Thread.currentThread() == this.server.getRunningThread() && this.server.isRunning()
++            && !chunkTaskScheduler.hasShutdown() && !chunkHolderManager.areTicketUpdatesBlocked()
++            && this.leaf$canBatchChunkLoads(minChunkX, maxChunkX, minChunkZ, maxChunkZ);
++        // Leaf end - Batch tickets for rectangular chunk loads
+ 
+         final java.util.function.Consumer<net.minecraft.world.level.chunk.ChunkAccess> consumer = (final ChunkAccess chunk) -> {
+             if (chunk != null) {
+                 synchronized (ret) {
+                     ret.add(chunk);
+                 }
+-                chunkHolderManager.addTicketAtLevel(ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.CHUNK_LOAD, chunk.getPos(), ticketLevel, holderIdentifier);
++                if (!batch) { // Leaf - Batch tickets for rectangular chunk loads
++                    chunkHolderManager.addTicketAtLevel(ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.CHUNK_LOAD, chunk.getPos(), ticketLevel, holderIdentifier);
++                } // Leaf - Batch tickets for rectangular chunk loads
+             }
+             if (onEachLoad != null) {
+                 onEachLoad.accept(chunk);
+@@ -501,23 +510,73 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+                         onLoad.accept(java.util.Collections.unmodifiableList(ret));
+                     }
+                 } finally {
+-                    for (int i = 0, len = ret.size(); i < len; ++i) {
+-                        final ChunkPos chunkPos = ret.get(i).getPos();
++                    // Leaf start - Batch tickets for rectangular chunk loads
++                    if (batch) {
++                        this.leaf$releaseBatchTickets(minChunkX, maxChunkX, minChunkZ, maxChunkZ, ticketLevel, holderIdentifier);
++                    } else {
++                        for (int i = 0, len = ret.size(); i < len; ++i) {
++                            final ChunkPos chunkPos = ret.get(i).getPos();
+ 
+-                        chunkHolderManager.removeTicketAtLevel(ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.CHUNK_LOAD, chunkPos, ticketLevel, holderIdentifier);
++                            chunkHolderManager.removeTicketAtLevel(ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.CHUNK_LOAD, chunkPos, ticketLevel, holderIdentifier);
++                        }
+                     }
++                    // Leaf end - Batch tickets for rectangular chunk loads
+                 }
+             }
+         };
+ 
+-        for (int cx = minChunkX; cx <= maxChunkX; ++cx) {
+-            for (int cz = minChunkZ; cz <= maxChunkZ; ++cz) {
+-                ca.spottedleaf.moonrise.common.PlatformHooks.get().scheduleChunkLoad(
+-                    this, cx, cz, chunkStatus, true, priority, consumer
+-                );
++        // Leaf start - Batch tickets for rectangular chunk loads
++        try {
++            if (batch) {
++                for (int cx = minChunkX; cx <= maxChunkX; ++cx) {
++                    for (int cz = minChunkZ; cz <= maxChunkZ; ++cz) {
++                        chunkHolderManager.addTicketAtLevel(ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.CHUNK_LOAD, cx, cz, ticketLevel, holderIdentifier);
++                    }
++                }
++                chunkHolderManager.processTicketUpdates();
++            }
++            for (int cx = minChunkX; cx <= maxChunkX; ++cx) {
++                for (int cz = minChunkZ; cz <= maxChunkZ; ++cz) {
++                    ca.spottedleaf.moonrise.common.PlatformHooks.get().scheduleChunkLoad(
++                        this, cx, cz, chunkStatus, !batch, priority, consumer
++                    );
++                }
++            }
++        } catch (final Throwable failure) {
++            if (batch) {
++                this.leaf$releaseBatchTickets(minChunkX, maxChunkX, minChunkZ, maxChunkZ, ticketLevel, holderIdentifier);
++            }
++            throw failure;
++        }
++        // Leaf end - Batch tickets for rectangular chunk loads
++    }
++
++    // Leaf start - Batch tickets for rectangular chunk loads
++    private boolean leaf$canBatchChunkLoads(final int minX, final int maxX, final int minZ, final int maxZ) {
++        if (minX > maxX || minZ > maxZ || !ChunkPos.isValid(minX, minZ) || !ChunkPos.isValid(maxX, maxZ)
++            || ((long)maxX - minX + 1) * ((long)maxZ - minZ + 1) > 256) {
++            return false;
++        }
++        for (int x = minX; x <= maxX; ++x) {
++            for (int z = minZ; z <= maxZ; ++z) {
++                if (this.chunkTaskScheduler.chunkHolderManager.ticketLockArea.isHeldByCurrentThread(x, z)
++                    || this.chunkTaskScheduler.schedulingLockArea.isHeldByCurrentThread(x, z)) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    }
++
++    private void leaf$releaseBatchTickets(final int minX, final int maxX, final int minZ, final int maxZ, final int level, final Long id) {
++        final var manager = this.chunkTaskScheduler.chunkHolderManager;
++        for (int x = minX; x <= maxX; ++x) {
++            for (int z = minZ; z <= maxZ; ++z) {
++                manager.removeTicketAtLevel(ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler.CHUNK_LOAD, x, z, level, id);
+             }
+         }
+     }
++    // Leaf end - Batch tickets for rectangular chunk loads
+ 
+     @Override
+     public final ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.ViewDistanceHolder moonrise$getViewDistanceHolder() {
