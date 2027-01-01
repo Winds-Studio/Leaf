@@ -6,6 +6,7 @@ import io.papermc.paper.threadedregions.scheduler.FoliaGlobalRegionScheduler;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.packs.repository.Pack;
+import net.minecraft.server.packs.repository.PackRepository;
 import org.dreeam.leaf.config.modules.async.MultithreadedTracker;
 import org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking;
 import org.jspecify.annotations.NullMarked;
@@ -15,12 +16,15 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 @NullMarked
 public final class ParallelWorldTicker implements AutoCloseable {
@@ -32,6 +36,8 @@ public final class ParallelWorldTicker implements AutoCloseable {
     private final ArrayList<WorldTick> pendingTicks = new ArrayList<>();
     private final ArrayList<EntityScheduler> deferredEntities = new ArrayList<>();
     private @Nullable PendingReloads pendingReloads;
+    private @Nullable ArrayDeque<Runnable> draining;
+    private int reloadBudget = PendingReloads.MAX_REQUESTS;
 
     public ParallelWorldTicker(final MinecraftServer server, final BiConsumer<ServerLevel, BooleanSupplier> tickLevel) {
         this.server = server;
@@ -81,6 +87,11 @@ public final class ParallelWorldTicker implements AutoCloseable {
             }
         });
         this.server.serverLevelTickingSemaphore.acquire();
+        // Shutdown may have started while the main thread was waiting for a worker.
+        if (!this.server.isRunning()) {
+            this.server.serverLevelTickingSemaphore.release();
+            return;
+        }
         final int index = this.pendingTicks.size();
         try {
             this.pendingTicks.add(tick);
@@ -125,50 +136,139 @@ public final class ParallelWorldTicker implements AutoCloseable {
         }
     }
 
-    public synchronized PendingReloads pendingReloads() {
-        if (this.pendingReloads == null) this.pendingReloads = new PendingReloads(this.server);
+    public synchronized PendingReloads pendingReloads(final @Nullable Collection<String> target) {
+        if (this.pendingReloads == null) {
+            this.pendingReloads = new PendingReloads(target);
+        } else if (target != null && this.pendingReloads.revision != this.server.getPackRepository().pwt$revision()) {
+            // A discovery handler may have read the old catalog before the registrar published its changes.
+            this.pendingReloads.rebase(target);
+        }
         return this.pendingReloads;
     }
 
-    public static final class PendingReloads {
-        private static final int MAX_REQUESTS = 64;
-        private final MinecraftServer server;
-        private final ArrayDeque<Runnable> requests = new ArrayDeque<>();
-        private @Nullable List<Pack> selected;
+    // Close each projection before another reload can observe it, even while world ticks are paused.
+    public void finishReload() {
+        final PendingReloads nested = this.pendingReloads;
+        this.pendingReloads = null;
+        if (nested != null) this.drain(nested.requests);
+    }
 
-        private PendingReloads(final MinecraftServer server) {
-            this.server = server;
+    private void drain(final ArrayDeque<Runnable> requests) {
+        if (requests.isEmpty()) return;
+        this.reloadBudget -= requests.size();
+        if (this.draining != null) {
+            // Run callback requests before the next sibling without growing the Java stack.
+            while (!requests.isEmpty()) this.draining.addFirst(requests.removeLast());
+            return;
         }
-
-        public synchronized Collection<Pack> selected() {
-            return this.selected == null ? this.server.getPackRepository().getSelectedPacks() : this.selected;
-        }
-
-        public synchronized void enqueue(final Runnable request) {
-            if (!this.server.isRunning() || this.requests.size() >= MAX_REQUESTS) {
-                throw new IllegalStateException("Server is stopping or the world batch has too many reload requests");
-            }
-            this.requests.addLast(request);
-        }
-
-        // Commands return the projected count immediately; replay the edit, not this snapshot, on the owner.
-        public synchronized void change(final List<Pack> selected, final Runnable request) {
-            this.enqueue(request);
-            this.selected = List.copyOf(selected);
-        }
-
-        private void drain() {
-            while (!this.requests.isEmpty()) {
-                if (!this.server.isRunning() || this.server.hasStopped()) {
-                    MinecraftServer.LOGGER.warn("Discarding {} pending datapack requests on shutdown", this.requests.size());
+        this.draining = requests;
+        try {
+            while (!requests.isEmpty()) {
+                if (!this.server.isRunning() || this.server.isStopped() || this.server.hasStopped()) {
+                    MinecraftServer.LOGGER.warn("Discarding {} pending datapack requests on shutdown", requests.size());
                     return;
                 }
                 try {
-                    this.requests.removeFirst().run();
+                    requests.removeFirst().run();
                 } catch (RuntimeException failure) {
                     MinecraftServer.LOGGER.warn("Failed to apply a deferred datapack change", failure);
                 }
             }
+        } finally {
+            this.draining = null;
+            this.reloadBudget = PendingReloads.MAX_REQUESTS;
+        }
+    }
+
+    public final class PendingReloads {
+        private static final int MAX_REQUESTS = 64;
+        private final ArrayDeque<Runnable> requests = new ArrayDeque<>();
+        private PackRepository view = server.getPackRepository();
+        private @Nullable PackRepository lastReload;
+        private int revision = this.view.pwt$revision();
+        private int scans;
+        private @Nullable HashSet<String> edited;
+
+        private PendingReloads(final @Nullable Collection<String> target) {
+            if (target != null) this.rebase(target);
+        }
+
+        private void rebase(final Collection<String> target) {
+            final PackRepository live = server.getPackRepository();
+            this.revision = live.pwt$revision();
+            if (this.edited == null) {
+                this.view = live.pwt$withIds(target);
+            } else {
+                // Keep explicit edits from discovery callbacks and add any automatically enabled packs.
+                final ArrayList<String> merged = new ArrayList<>(this.view.getSelectedIds());
+                for (final String id : target) {
+                    if (!this.edited.contains(id) && !merged.contains(id)) merged.add(id);
+                }
+                this.view = live.pwt$withIds(merged);
+            }
+            this.lastReload = this.view;
+        }
+
+        public synchronized PackRepository view() {
+            return this.view;
+        }
+
+        // A scan is shared by the synchronous query and the eventual owner-side registrar event.
+        public PackRepository refresh(final @Nullable Consumer<Map<String, Pack>> reload) {
+            // Only scans serialize on this lock. Ordinary queries and edits do not wait for disk I/O.
+            synchronized (this.requests) {
+                synchronized (this) {
+                    this.checkCapacity();
+                }
+                return this.publish(server.getPackRepository().pwt$scan(), reload);
+            }
+        }
+
+        private synchronized PackRepository publish(final Map<String, Pack> scanned, final @Nullable Consumer<Map<String, Pack>> reload) {
+            final Collection<String> selected = this.view.getSelectedIds();
+            final PackRepository preview = server.getPackRepository().pwt$preview(scanned, selected);
+            if (reload != null) {
+                final Collection<String> disabled;
+                if (this.lastReload == null) {
+                    disabled = server.getWorldData().getDataConfiguration().dataPacks().getDisabled();
+                } else {
+                    disabled = new HashSet<>(this.lastReload.getAvailableIds());
+                    disabled.removeAll(this.lastReload.getSelectedIds());
+                }
+                preview.setSelected(net.minecraft.server.commands.ReloadCommand.pwt$select(preview, selected, disabled), false);
+            }
+            final int expected = this.revision + this.scans;
+            this.enqueue(() -> {
+                final PackRepository live = server.getPackRepository();
+                // A preceding owner callback may have published a newer catalog.
+                final Map<String, Pack> current = live.pwt$revision() == expected ? scanned : live.pwt$scan();
+                if (reload == null) server.pwt$discoverPacks(current, null);
+                else reload.accept(current);
+            });
+            ++this.scans;
+            if (reload != null) this.lastReload = preview;
+            return this.view = preview;
+        }
+
+        private void checkCapacity() {
+            if (!server.isRunning() || this.requests.size() >= reloadBudget) {
+                throw new IllegalStateException("Server is stopping or the world batch has too many reload requests");
+            }
+        }
+
+        private void enqueue(final Runnable request) {
+            this.checkCapacity();
+            this.requests.addLast(request);
+        }
+
+        // Commands return the projected count immediately; replay the edit, not this snapshot, on the owner.
+        public synchronized void change(final String id, final List<Pack> selected, final Runnable request) {
+            this.enqueue(request);
+            if (Thread.currentThread() == server.getRunningThread()) {
+                if (this.edited == null) this.edited = new HashSet<>();
+                this.edited.add(id);
+            }
+            this.lastReload = this.view = this.view.pwt$withSelection(selected);
         }
     }
 
@@ -191,6 +291,9 @@ public final class ParallelWorldTicker implements AutoCloseable {
     }
 
     public void finishTick() {
+        // Future.get published all requests. Tracker and chunk callbacks may start their own reloads.
+        final PendingReloads reloads = this.pendingReloads;
+        this.pendingReloads = null;
         if (MultithreadedTracker.enabled) {
             this.server.pwt$finishingWorldBatch = true;
             try {
@@ -204,9 +307,6 @@ public final class ParallelWorldTicker implements AutoCloseable {
                 this.server.pwt$finishingWorldBatch = false;
             }
         }
-        // Future.get published all world requests. Reentrant reloads belong to the next batch.
-        final PendingReloads reloads = this.pendingReloads;
-        this.pendingReloads = null;
         this.server.pwt$deliveringChunkCallbacks = true;
         try {
             for (final ServerLevel level : this.server.getAllLevels()) {
@@ -217,7 +317,7 @@ public final class ParallelWorldTicker implements AutoCloseable {
         } finally {
             this.server.pwt$deliveringChunkCallbacks = false;
         }
-        if (reloads != null) reloads.drain();
+        if (reloads != null) this.drain(reloads.requests);
     }
 
     public static final class WorldTasks extends FoliaGlobalRegionScheduler {

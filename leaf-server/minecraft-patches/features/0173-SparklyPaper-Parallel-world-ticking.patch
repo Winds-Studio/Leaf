@@ -668,7 +668,7 @@ index be66295d5dbbb8f1e80c9518f042824afe90ce29..98a7d38a88227429a092f85a87aeb887
      @Override
      protected void playSound(final BlockSource source) {
 diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
-index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7c0cb307a 100644
+index 3107836391702720725ee7d872c9f2534de89935..451c3582c1f61175deb42fd52c5584be71a96a56 100644
 --- a/net/minecraft/server/MinecraftServer.java
 +++ b/net/minecraft/server/MinecraftServer.java
 @@ -336,6 +336,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
@@ -679,24 +679,31 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
      // Paper start - improve tick loop
      public final ca.spottedleaf.common.time.TickData tickTimes1s  = new ca.spottedleaf.common.time.TickData(java.util.concurrent.TimeUnit.SECONDS.toNanos(1L));
      public final ca.spottedleaf.common.time.TickData tickTimes5s  = new ca.spottedleaf.common.time.TickData(java.util.concurrent.TimeUnit.SECONDS.toNanos(5L));
-@@ -483,6 +484,26 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -483,6 +484,33 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      private long lastMidTickExecute;
      private long lastMidTickExecuteFailure;
  
 +    // Leaf start - SparklyPaper: Parallel world ticking
 +    private org.dreeam.leaf.async.world.@Nullable ParallelWorldTicker pwt$worldTicker;
 +
-+    private boolean pwt$reloading;
++    public boolean pwt$ownsShutdown() {
++        return this.serverLevelTickingSemaphore != null && this.serverThread.isAlive();
++    }
++
++    private @Nullable Collection<String> pwt$reloadTarget;
++    private boolean pwt$discovering;
++
++    public boolean pwt$isDiscovering() {
++        return this.isTaskOwner() && this.pwt$discovering;
++    }
 +
 +    public org.dreeam.leaf.async.world.ParallelWorldTicker.@Nullable PendingReloads pwt$pendingReloads() {
 +        if (this.pwt$worldTicker == null) return null;
 +        if (this.isTaskOwner()) {
-+            if (!this.pwt$reloading) return null;
-+        } else {
-+            final var worker = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
-+            if (worker == null || worker.currentTickingServerLevel == null) return null;
++            return this.pwt$reloadTarget == null ? null : this.pwt$worldTicker.pendingReloads(this.pwt$reloadTarget);
 +        }
-+        return this.pwt$worldTicker.pendingReloads();
++        final var worker = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++        return worker == null || worker.currentTickingServerLevel == null ? null : this.pwt$worldTicker.pendingReloads(null);
 +    }
 +
 +    public boolean pwt$finishingWorldBatch;
@@ -706,7 +713,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
      private boolean tickMidTickTasks() {
          // give all worlds a fair chance at by targeting them all.
          // if we execute too many tasks, that's fine - we have logic to correctly handle overuse of allocated time.
-@@ -506,6 +527,29 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -506,6 +534,29 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      @Override
      public final void moonrise$executeMidTickTasks() {
          final long startTime = System.nanoTime();
@@ -736,7 +743,15 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
          if ((startTime - this.lastMidTickExecute) <= CHUNK_TASK_QUEUE_BACKOFF_MIN_TIME || (startTime - this.lastMidTickExecuteFailure) <= TASK_EXECUTION_FAILURE_BACKOFF) {
              // it's shown to be bad to constantly hit the queue (chunk loads slow to a crawl), even if no tasks are executed.
              // so, backoff to prevent this
-@@ -1100,6 +1144,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -925,6 +976,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+ 
+     // CraftBukkit start
+     public void prepareLevel(ServerLevel level) {
++        if (!this.isTaskOwner()) throw new IllegalStateException("Only the server thread can prepare worlds"); // Leaf - SparklyPaper: Parallel world ticking
+         this.forceTicks = true;
+         // CraftBukkit end
+         ChunkLoadCounter chunkLoadCounter = new ChunkLoadCounter();
+@@ -1100,6 +1152,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          // Paper start - rewrite chunk system
          // note: make sure we call deactivateTicketsOnClosing
          for (final ServerLevel world : this.getAllLevels()) {
@@ -749,7 +764,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
              world.getChunkSource().deactivateTicketsOnClosing();
          }
          // Paper end - rewrite chunk system
-@@ -1241,7 +1291,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1241,7 +1299,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          }
          profiler.popPush("moonrise:run_all_chunk");
          // Paper start - rewrite chunk system
@@ -764,7 +779,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
              profiler.push(world.toString() + " " + world.dimension().identifier()); // keep same formatting from regular tick, see tickChildren
  
              // note: legacy tasks may expect a distance manager update
-@@ -1251,6 +1308,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1251,6 +1316,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
              world.getChunkSource().mainThreadProcessor.executeAllRecentInternalTasks();
              profiler.popPush("moonrise:chunk_system_tasks");
              ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)world).moonrise$getChunkTaskScheduler().executeAllRecentlyQueuedMainThreadTasks();
@@ -776,7 +791,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
              profiler.pop();
  
              profiler.pop(); // world name
-@@ -1521,7 +1583,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1521,7 +1591,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          this.waitingForNextTick = true;
  
          try {
@@ -785,7 +800,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
          } finally {
              this.waitingForNextTick = false;
          }
-@@ -1828,9 +1890,53 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1828,9 +1898,53 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
      public final io.papermc.paper.threadedregions.EntityScheduler.EntitySchedulerTickList entitySchedulerTickList = new io.papermc.paper.threadedregions.EntityScheduler.EntitySchedulerTickList(); // Paper - optimise Folia entity scheduler
  
@@ -839,7 +854,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
          this.server.getScheduler().mainThreadHeartbeat(); // CraftBukkit
          // Paper start - optimise Folia entity scheduler
          ((io.papermc.paper.threadedregions.scheduler.FoliaGlobalRegionScheduler)org.bukkit.Bukkit.getGlobalRegionScheduler()).tick();
-@@ -1840,6 +1946,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1840,6 +1954,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
              }
  
              scheduler.executeTick();
@@ -847,7 +862,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
          }
          // Paper end - optimise Folia entity scheduler
          // Paper end - Folia scheduler API
-@@ -1878,28 +1985,38 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1878,28 +1993,38 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          this.updateEffectiveRespawnData();
  
          this.isIteratingOverLevels = true; // Paper - Throw exception on world create while being ticked
@@ -899,7 +914,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
  
          profiler.popPush("connection");
          this.tickConnection();
-@@ -1989,6 +2106,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1989,6 +2114,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          Map<ResourceKey<Level>, ServerLevel> oldLevels = this.levels;
          Map<ResourceKey<Level>, ServerLevel> newLevels = Maps.newLinkedHashMap(oldLevels);
          newLevels.remove(level.dimension());
@@ -908,7 +923,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
          this.levels = Collections.unmodifiableMap(newLevels);
      }
      // CraftBukkit end
-@@ -2322,6 +2441,25 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -2322,6 +2449,25 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          return this.serverThread;
      }
  
@@ -934,7 +949,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
      public int getCompressionThreshold() {
          return 256;
      }
-@@ -2356,6 +2494,31 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -2356,6 +2502,61 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          final Collection<String> packsToEnable, final io.papermc.paper.event.server.ServerResourcesReloadedEvent.Cause cause
      ) {
          // Paper end - Add ServerResourcesReloadedEvent
@@ -942,20 +957,50 @@ index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7
 +        if (this.pwt$worldTicker == null) return this.pwt$reloadResources(packsToEnable, cause);
 +        if (!this.isTaskOwner()) {
 +            // A world worker cannot wait for a future whose owner is joining that same worker.
-+            if (this.isSameThread() || !this.isRunning() || this.hasStopped()) {
++            if (this.isSameThread() || !this.isRunning() || this.isStopped() || this.hasStopped()) {
 +                return CompletableFuture.failedFuture(new IllegalStateException("Resource reload requires the server thread"));
 +            }
 +            final List<String> ids = List.copyOf(packsToEnable);
-+            return this.submit(() -> this.reloadResources(ids, cause)).thenCompose(java.util.function.Function.identity());
++            return this.submit(() -> this.pwt$reloadOnOwner(ids, cause, null)).thenCompose(java.util.function.Function.identity());
 +        }
-+        if (this.pwt$reloading) {
++        return this.pwt$reloadOnOwner(packsToEnable, cause, null);
++    }
++
++    public CompletableFuture<Void> pwt$discoverPacks(final Map<String, Pack> scanned, final io.papermc.paper.event.server.ServerResourcesReloadedEvent.@Nullable Cause cause) {
++        if (this.pwt$worldTicker != null && !this.isTaskOwner()) {
++            throw new IllegalStateException("Datapack discovery requires the server thread");
++        }
++        return this.pwt$reloadOnOwner(this.packRepository.getSelectedIds(), cause, scanned);
++    }
++
++    private CompletableFuture<Void> pwt$reloadOnOwner(
++        final Collection<String> packsToEnable, final io.papermc.paper.event.server.ServerResourcesReloadedEvent.@Nullable Cause cause,
++        final @Nullable Map<String, Pack> scanned
++    ) {
++        if (this.pwt$worldTicker != null && (!this.isTaskOwner() || !this.isRunning() || this.isStopped() || this.hasStopped())) {
++            return CompletableFuture.failedFuture(new IllegalStateException("Cannot reload resources during shutdown"));
++        }
++        if (this.pwt$worldTicker != null && this.pwt$reloadTarget != null) {
 +            return CompletableFuture.failedFuture(new IllegalStateException("Resource reload already in progress"));
 +        }
-+        this.pwt$reloading = true;
 +        try {
-+            return this.pwt$reloadResources(packsToEnable, cause);
++            Collection<String> target = packsToEnable;
++            if (this.pwt$worldTicker != null) this.pwt$reloadTarget = target;
++            if (scanned != null) {
++                this.pwt$discovering = this.pwt$worldTicker != null;
++                this.packRepository.pwt$apply(scanned, cause != null);
++                this.pwt$discovering = false;
++                if (cause == null) return CompletableFuture.completedFuture(null);
++                target = net.minecraft.server.commands.ReloadCommand.pwt$select(this.packRepository, target, this.worldData.getDataConfiguration().dataPacks().getDisabled());
++                if (this.pwt$worldTicker != null) this.pwt$reloadTarget = target;
++            }
++            return this.pwt$reloadResources(target, cause);
 +        } finally {
-+            this.pwt$reloading = false;
++            if (this.pwt$worldTicker != null) {
++                this.pwt$discovering = false;
++                this.pwt$reloadTarget = null;
++                this.pwt$worldTicker.finishReload();
++            }
 +        }
 +    }
 +
@@ -1017,7 +1062,7 @@ index 288f2654f53585e948e4f9a0f0e06c14a0df228a..7060133527f0b8d0f376b348667d08be
                  List<ClientboundUpdateAdvancementsPacket.PositionedAdvancement> convertedAdded = added.stream()
                      .map(ClientboundUpdateAdvancementsPacket.PositionedAdvancement::fromNode)
 diff --git a/net/minecraft/server/commands/DataPackCommand.java b/net/minecraft/server/commands/DataPackCommand.java
-index 0da1e4ada8616af825ddd4678e61246c672f9c4f..bb828b06d28dbd64cf42391a6215029a663ee0fe 100644
+index 0da1e4ada8616af825ddd4678e61246c672f9c4f..3856608918710bb75a146aa8417a485612fb1222 100644
 --- a/net/minecraft/server/commands/DataPackCommand.java
 +++ b/net/minecraft/server/commands/DataPackCommand.java
 @@ -118,7 +118,7 @@ public class DataPackCommand {
@@ -1038,7 +1083,7 @@ index 0da1e4ada8616af825ddd4678e61246c672f9c4f..bb828b06d28dbd64cf42391a6215029a
                                                      )
                                                  )
                                          )
-@@ -219,32 +219,76 @@ public class DataPackCommand {
+@@ -219,31 +219,74 @@ public class DataPackCommand {
          return Command.SINGLE_SUCCESS;
      }
  
@@ -1078,8 +1123,9 @@ index 0da1e4ada8616af825ddd4678e61246c672f9c4f..bb828b06d28dbd64cf42391a6215029a
 +        } else {
 +            final String id = pack.getId();
 +            synchronized (pending) {
-+                selected = editSelection(pending.selected(), pack, inserter);
-+                pending.change(selected, () -> {
++                final Pack currentPack = getPack(source, id, inserter != null);
++                selected = editSelection(pending.view().getSelectedPacks(), currentPack, inserter);
++                pending.change(id, selected, () -> {
 +                    try {
 +                        final Pack current = getPack(source, id, inserter != null);
 +                        final List<Pack> updated = editSelection(source.getServer().getPackRepository().getSelectedPacks(), current, inserter);
@@ -1107,14 +1153,12 @@ index 0da1e4ada8616af825ddd4678e61246c672f9c4f..bb828b06d28dbd64cf42391a6215029a
 +        return selected;
 +    }
 +
-+    private static Collection<Pack> refreshPacks(final CommandSourceStack source, final PackRepository repository) {
++    private static PackRepository refreshPacks(final CommandSourceStack source) {
 +        final var pending = source.getServer().pwt$pendingReloads();
-+        if (pending == null) {
-+            repository.reload();
-+            return repository.getSelectedPacks();
-+        }
-+        pending.enqueue(repository::reload);
-+        return pending.selected();
++        if (pending != null) return pending.refresh(null);
++        final PackRepository repository = source.getServer().getPackRepository();
++        source.getServer().pwt$discoverPacks(repository.pwt$scan(), null);
++        return repository;
 +    }
 +    // Leaf end - SparklyPaper: Parallel world ticking
 +
@@ -1123,24 +1167,23 @@ index 0da1e4ada8616af825ddd4678e61246c672f9c4f..bb828b06d28dbd64cf42391a6215029a
      }
  
      private static int listAvailablePacks(final CommandSourceStack source) {
-         PackRepository repository = source.getServer().getPackRepository();
+-        PackRepository repository = source.getServer().getPackRepository();
 -        repository.reload();
--        Collection<Pack> selectedPacks = repository.getSelectedPacks();
-+        Collection<Pack> selectedPacks = refreshPacks(source, repository); // Leaf - SparklyPaper: Parallel world ticking
++        PackRepository repository = refreshPacks(source); // Leaf - SparklyPaper: Parallel world ticking
+         Collection<Pack> selectedPacks = repository.getSelectedPacks();
          Collection<Pack> availablePacks = repository.getAvailablePacks();
          FeatureFlagSet enabledFeatures = source.enabledFeatures();
-         List<Pack> unselectedPacks = availablePacks.stream()
-@@ -266,8 +310,7 @@ public class DataPackCommand {
+@@ -265,8 +308,7 @@ public class DataPackCommand {
+     }
  
      private static int listEnabledPacks(final CommandSourceStack source) {
-         PackRepository repository = source.getServer().getPackRepository();
+-        PackRepository repository = source.getServer().getPackRepository();
 -        repository.reload();
--        Collection<? extends Pack> selectedPacks = repository.getSelectedPacks();
-+        Collection<? extends Pack> selectedPacks = refreshPacks(source, repository); // Leaf - SparklyPaper: Parallel world ticking
++        PackRepository repository = refreshPacks(source); // Leaf - SparklyPaper: Parallel world ticking
+         Collection<? extends Pack> selectedPacks = repository.getSelectedPacks();
          if (selectedPacks.isEmpty()) {
              source.sendSuccess(() -> Component.translatable("commands.datapack.list.enabled.none"), false);
-         } else {
-@@ -283,19 +326,27 @@ public class DataPackCommand {
+@@ -283,8 +325,14 @@ public class DataPackCommand {
      }
  
      private static Pack getPack(final CommandContext<CommandSourceStack> context, final String name, final boolean enabling) throws CommandSyntaxException {
@@ -1151,19 +1194,13 @@ index 0da1e4ada8616af825ddd4678e61246c672f9c4f..bb828b06d28dbd64cf42391a6215029a
 +    }
 +
 +    private static Pack getPack(final CommandSourceStack source, final String id, final boolean enabling) throws CommandSyntaxException {
-+        PackRepository repository = source.getServer().getPackRepository();
++        final var pending = source.getServer().pwt$pendingReloads();
++        PackRepository repository = pending == null ? source.getServer().getPackRepository() : pending.view();
 +        // Leaf end - SparklyPaper: Parallel world ticking
          Pack pack = repository.getPack(id);
          if (pack == null) {
              throw ERROR_UNKNOWN_PACK.create(id);
-         } else {
--            boolean enabled = repository.getSelectedPacks().contains(pack);
-+            // Leaf start - SparklyPaper: Parallel world ticking
-+            final var pending = source.getServer().pwt$pendingReloads();
-+            boolean enabled = (pending == null ? repository.getSelectedPacks() : pending.selected()).contains(pack);
-+            // Leaf end - SparklyPaper: Parallel world ticking
-             if (enabling && enabled) {
-                 throw ERROR_PACK_ALREADY_ENABLED.create(id);
+@@ -295,7 +343,7 @@ public class DataPackCommand {
              } else if (!enabling && !enabled) {
                  throw ERROR_PACK_ALREADY_DISABLED.create(id);
              } else {
@@ -1193,24 +1230,44 @@ index 9184d989efd2e57f5db59352438b0a4cbb752f8c..1d23687e977599390a339d64c3e8be2d
              }
  
 diff --git a/net/minecraft/server/commands/ReloadCommand.java b/net/minecraft/server/commands/ReloadCommand.java
-index 80fef4277b9e986c17a4cb895e130726bdb63229..2f5e6cd7004eafa1994e166b461b94814c5e1818 100644
+index 80fef4277b9e986c17a4cb895e130726bdb63229..226da4bf9badbb9c0485029cb0d11b795bcbe2ee 100644
 --- a/net/minecraft/server/commands/ReloadCommand.java
 +++ b/net/minecraft/server/commands/ReloadCommand.java
-@@ -39,6 +39,13 @@ public class ReloadCommand {
+@@ -9,7 +9,6 @@ import net.minecraft.commands.Commands;
+ import net.minecraft.network.chat.Component;
+ import net.minecraft.server.MinecraftServer;
+ import net.minecraft.server.packs.repository.PackRepository;
+-import net.minecraft.world.level.storage.WorldData;
+ import org.slf4j.Logger;
+ 
+ public class ReloadCommand {
+@@ -23,11 +22,10 @@ public class ReloadCommand {
+         });
+     }
+ 
+-    private static Collection<String> discoverNewPacks(final PackRepository packRepository, final WorldData worldData, final Collection<String> currentPacks) {
+-        packRepository.reload(true); // Paper - will perform a full reload
++    // Leaf start - SparklyPaper: Parallel world ticking
++    public static Collection<String> pwt$select(final PackRepository packRepository, final Collection<String> currentPacks, final Collection<String> disabled) {
+         Collection<String> selected = Lists.newArrayList(currentPacks);
+-        Collection<String> disabled = worldData.getDataConfiguration().dataPacks().getDisabled();
+-
++        // Leaf end - SparklyPaper: Parallel world ticking
+         for (String pack : packRepository.getAvailableIds()) {
+             if (!disabled.contains(pack) && !selected.contains(pack)) {
+                 selected.add(pack);
+@@ -39,25 +37,41 @@ public class ReloadCommand {
  
      // CraftBukkit start
      public static void reload(MinecraftServer server) {
-+        // Leaf start - SparklyPaper: Parallel world ticking
-+        final var pending = server.pwt$pendingReloads();
-+        if (pending != null) {
-+            pending.enqueue(() -> reload(server));
-+            return;
-+        }
-+        // Leaf end - SparklyPaper: Parallel world ticking
-         PackRepository packRepository = server.getPackRepository();
-         WorldData worldData = server.getWorldData();
-         Collection<String> selectedIds = packRepository.getSelectedIds();
-@@ -49,15 +56,26 @@ public class ReloadCommand {
+-        PackRepository packRepository = server.getPackRepository();
+-        WorldData worldData = server.getWorldData();
+-        Collection<String> selectedIds = packRepository.getSelectedIds();
+-        Collection<String> collection = discoverNewPacks(packRepository, worldData, selectedIds);
+-        server.reloadResources(collection, io.papermc.paper.event.server.ServerResourcesReloadedEvent.Cause.PLUGIN); // Paper - Add ServerResourcesReloadedEvent
++        reload(server, null); // Leaf - SparklyPaper: Parallel world ticking
+     }
+     // CraftBukkit end
  
      public static void register(final CommandDispatcher<CommandSourceStack> dispatcher) {
          dispatcher.register(Commands.literal("reload").requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS)).executes(s -> {
@@ -1223,30 +1280,39 @@ index 80fef4277b9e986c17a4cb895e130726bdb63229..2f5e6cd7004eafa1994e166b461b9481
 -            source.sendSuccess(() -> Component.translatable("commands.reload.success"), true);
 -            reloadPacks(newSelectedPacks, source);
 +            // Leaf start - SparklyPaper: Parallel world ticking
-+            final CommandSourceStack source = s.getSource();
-+            final var pending = source.getServer().pwt$pendingReloads();
-+            if (pending == null) {
-+                reloadCommand(source);
-+            } else {
-+                pending.enqueue(() -> reloadCommand(source));
-+            }
++            reload(s.getSource().getServer(), s.getSource());
              return 0;
 +            // Leaf end - SparklyPaper: Parallel world ticking
          }));
      }
 +
 +    // Leaf start - SparklyPaper: Parallel world ticking
-+    private static void reloadCommand(final CommandSourceStack source) {
-+        final MinecraftServer server = source.getServer();
-+        final PackRepository repository = server.getPackRepository();
-+        final Collection<String> selected = discoverNewPacks(repository, server.getWorldData(), repository.getSelectedIds());
-+        source.sendSuccess(() -> Component.translatable("commands.reload.success"), true);
-+        reloadPacks(selected, source);
++    private static void reload(final MinecraftServer server, final @org.jspecify.annotations.Nullable CommandSourceStack source) {
++        final var pending = server.pwt$pendingReloads();
++        if (pending == null) {
++            apply(server, source, server.getPackRepository().pwt$scan());
++        } else {
++            pending.refresh(scanned -> apply(server, source, scanned));
++        }
++    }
++
++    private static void apply(final MinecraftServer server, final @org.jspecify.annotations.Nullable CommandSourceStack source,
++                              final java.util.Map<String, net.minecraft.server.packs.repository.Pack> scanned) {
++        if (source == null) {
++            server.pwt$discoverPacks(scanned, io.papermc.paper.event.server.ServerResourcesReloadedEvent.Cause.PLUGIN);
++        } else {
++            source.sendSuccess(() -> Component.translatable("commands.reload.success"), true);
++            server.pwt$discoverPacks(scanned, io.papermc.paper.event.server.ServerResourcesReloadedEvent.Cause.COMMAND).exceptionally(throwable -> {
++                LOGGER.warn("Failed to execute reload", throwable);
++                source.sendFailure(Component.translatable("commands.reload.failure"));
++                return null;
++            });
++        }
 +    }
 +    // Leaf end - SparklyPaper: Parallel world ticking
  }
 diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
-index a67a31e67227c596db6df4f174ab23f45f0c327f..83050773199cf4992978c0e4f4f9e3d6b7039e8e 100644
+index a67a31e67227c596db6df4f174ab23f45f0c327f..eadeafd0df4b3e7a8c04e5ee15b5d95a6150942d 100644
 --- a/net/minecraft/server/dedicated/DedicatedServer.java
 +++ b/net/minecraft/server/dedicated/DedicatedServer.java
 @@ -261,6 +261,12 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
@@ -1262,6 +1328,17 @@ index a67a31e67227c596db6df4f174ab23f45f0c327f..83050773199cf4992978c0e4f4f9e3d6
          com.destroystokyo.paper.VersionHistoryManager.INSTANCE.getClass(); // Paper - load version history now
  
          // Gale start - Pufferfish - SIMD support
+@@ -567,7 +573,9 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+         }
+ 
+         this.hasFullyShutdown = true; // Paper - Improved watchdog support
+-        System.exit(this.abnormalExit ? 70 : 0); // CraftBukkit // Paper - Improved watchdog support
++        if (!(Thread.currentThread() instanceof org.bukkit.craftbukkit.util.ServerShutdownThread)) { // Leaf - SparklyPaper: Parallel world ticking
++            System.exit(this.abnormalExit ? 70 : 0); // CraftBukkit // Paper - Improved watchdog support
++        } // Leaf - SparklyPaper: Parallel world ticking
+     }
+ 
+     @Override
 diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
 index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..fa31a3aae412d4f43f4467d8402a83a875c34981 100644
 --- a/net/minecraft/server/level/ServerChunkCache.java
@@ -1354,7 +1431,7 @@ index e543b992e18c9eb12dd2032aacbf30dcb9dcf412..fa31a3aae412d4f43f4467d8402a83a8
          protected boolean pollTask() {
              if (ServerChunkCache.this.runDistanceManagerUpdates()) {
 diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
-index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fc933a7d0fcf527f6b475c5bb7da4ca73bc695cc 100644
+index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..d36b506f0e50cb6155f6d9fd1725c2dab8727eb8 100644
 --- a/net/minecraft/server/level/ServerLevel.java
 +++ b/net/minecraft/server/level/ServerLevel.java
 @@ -197,7 +197,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
@@ -1366,7 +1443,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fc933a7d0fcf527f6b475c5bb7da4ca7
      private final ServerWaypointManager waypointManager;
      private EnvironmentAttributeSystem environmentAttributes;
      // Paper - rewrite chunk system
-@@ -223,6 +223,72 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -223,6 +223,74 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private final StructureCheck structureCheck;
      private final boolean tickTime;
      private final LevelDebugSynchronizers debugSynchronizers = new LevelDebugSynchronizers(this);
@@ -1398,6 +1475,8 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fc933a7d0fcf527f6b475c5bb7da4ca7
 +        }
 +        this.pwt$chunkCompletions.add(completion);
 +    }
++
++    public int pwt$dimensionTransfers;
 +
 +    public boolean pwt$isActive() {
 +        return !this.chunkTaskScheduler.hasShutdown() && this.server.getLevel(this.dimension()) == this;
@@ -1439,7 +1518,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fc933a7d0fcf527f6b475c5bb7da4ca7
  
      // CraftBukkit start
      private final ResourceKey<LevelStem> typeKey;
-@@ -322,6 +388,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -322,6 +390,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      private final ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.ChunkDataController chunkDataController;
      private final ca.spottedleaf.moonrise.patches.chunk_system.scheduling.ChunkTaskScheduler chunkTaskScheduler;
      private long lastMidTickFailure;
@@ -1447,7 +1526,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fc933a7d0fcf527f6b475c5bb7da4ca7
      private long tickedBlocksOrFluids;
      private final ca.spottedleaf.moonrise.common.misc.NearbyPlayers nearbyPlayers = new ca.spottedleaf.moonrise.common.misc.NearbyPlayers((ServerLevel)(Object)this);
      private static final LevelChunk[] EMPTY_LEVEL_CHUNKS = new LevelChunk[0];
-@@ -458,17 +525,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -458,17 +527,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
                  onEachLoad.accept(chunk);
              }
              if (loadedChunks.incrementAndGet() == requiredChunks) {
@@ -1470,7 +1549,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fc933a7d0fcf527f6b475c5bb7da4ca7
              }
          };
  
-@@ -481,6 +542,27 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -481,6 +544,27 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          }
      }
  
@@ -1498,7 +1577,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fc933a7d0fcf527f6b475c5bb7da4ca7
      @Override
      public final ca.spottedleaf.moonrise.patches.chunk_system.player.RegionizedPlayerChunkLoader.ViewDistanceHolder moonrise$getViewDistanceHolder() {
          return this.viewDistanceHolder;
-@@ -781,6 +863,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -781,6 +865,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
          this.chunkDataController = new ca.spottedleaf.moonrise.patches.chunk_system.io.datacontroller.ChunkDataController((ServerLevel)(Object)this, this.chunkTaskScheduler);
          // Paper end - rewrite chunk system
          this.getCraftServer().addWorld(this.getWorld()); // CraftBukkit
@@ -1512,7 +1591,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fc933a7d0fcf527f6b475c5bb7da4ca7
      }
  
      // Paper start
-@@ -1728,6 +1817,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1728,6 +1819,7 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      }
  
      private void addPlayer(final ServerPlayer player) {
@@ -1520,7 +1599,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fc933a7d0fcf527f6b475c5bb7da4ca7
          Entity existing = this.getEntity(player.getUUID());
          if (existing != null) {
              LOGGER.warn("Force-added player with duplicate UUID {}", player.getUUID());
-@@ -1740,7 +1830,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -1740,7 +1832,13 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
  
      // CraftBukkit start
      private boolean addEntity(final Entity entity, final org.bukkit.event.entity.CreatureSpawnEvent.@Nullable SpawnReason spawnReason) {
@@ -1535,7 +1614,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fc933a7d0fcf527f6b475c5bb7da4ca7
          entity.generation = false; // Paper - Don't fire sync event during generation; Reset flag if it was added during a ServerLevel generation process
          // Paper start - extra debug info
          if (entity.valid) {
-@@ -2764,6 +2860,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
+@@ -2764,6 +2862,11 @@ public class ServerLevel extends Level implements WorldGenLevel, ServerEntityGet
      }
  
      public boolean setChunkForced(final int chunkX, final int chunkZ, final boolean forced) {
@@ -1548,7 +1627,7 @@ index 6dea6fe9890247ca50bcd1c721f90367895ad1a6..fc933a7d0fcf527f6b475c5bb7da4ca7
          if (forced && updated) {
              this.getChunk(chunkX, chunkZ);
 diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
-index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..e2aaa916a49dc21d215564d0e5f25cf2b3c72c96 100644
+index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..6b1b679f05cc8d7c0b69588df831c242c3790f1d 100644
 --- a/net/minecraft/server/level/ServerPlayer.java
 +++ b/net/minecraft/server/level/ServerPlayer.java
 @@ -483,6 +483,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
@@ -1593,11 +1672,11 @@ index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..e2aaa916a49dc21d215564d0e5f25cf2
              return null;
          }
          if (!newExit.equals(exit)) {
-@@ -1633,14 +1638,17 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -1633,38 +1638,50 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
              this.removeVehicle();
          }
  
-+        if (newLevel != oldLevel && !newLevel.pwt$isActive()) return null; // Leaf - SparklyPaper: Parallel world ticking
++        if (!oldLevel.pwt$isActive() || newLevel != oldLevel && !newLevel.pwt$isActive()) return null; // Leaf - SparklyPaper: Parallel world ticking
          if (newLevel.dimension() == lastDimension) {
              this.connection.internalTeleport(PositionMoveRotation.of(transition), transition.relatives()); // CraftBukkit
 +            if (portalGuard != null && !this.isRemoved()) portalGuard.onSuccess(); // Leaf - SparklyPaper: Parallel world ticking
@@ -1607,11 +1686,68 @@ index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..e2aaa916a49dc21d215564d0e5f25cf2
              return this;
          }
  
+-        this.isChangingDimension = true;
+-        LevelData levelData = newLevel.getLevelData();
+-        this.connection.restartClientLoadTimerAfterRespawn(); // Paper - reset client world load status on cross-dimension teleport
+-        this.connection.send(new ClientboundRespawnPacket(this.createCommonSpawnInfo(newLevel), ClientboundRespawnPacket.KEEP_ALL_DATA));
+-        this.connection.send(new ClientboundChangeDifficultyPacket(levelData.getDifficulty(), levelData.isDifficultyLocked()));
+-        PlayerList playerList = this.server.getPlayerList();
+-        playerList.sendPlayerPermissionLevel(this);
+-        this.portalProcess = null; // SPIGOT-7785: there is no need to carry this over as it contains the old world/location and we might run into trouble if there is a portal in the same spot in both worlds
+-        oldLevel.removePlayerImmediately(this, Entity.RemovalReason.CHANGED_DIMENSION);
+-        this.unsetRemoved();
+-        ProfilerFiller profiler = Profiler.get();
+-        profiler.push("moving");
+-        if (oldLevelTypeKey == net.minecraft.world.level.dimension.LevelStem.OVERWORLD && newLevel.getTypeKey() == net.minecraft.world.level.dimension.LevelStem.NETHER) { // CraftBukkit - empty to fall through to null to event
+-            this.enteredNetherPosition = this.position();
+-        }
+-
+-        profiler.pop();
+-        profiler.push("placing");
+-        this.portalPos = org.bukkit.craftbukkit.util.CraftLocation.toBlockPos(exit); // Purpur - Fix stuck in portals
+-        this.setServerLevel(newLevel);
+-        this.connection.internalTeleport(PositionMoveRotation.of(transition), transition.relatives()); // CraftBukkit - use internal teleport without event
+-        this.connection.resetPosition();
+-        newLevel.addDuringTeleport(this);
+-        profiler.pop();
 +        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureOnlyTickThread("Cannot change dimension of a player off-main, from world[" + oldLevel.getWorld().getName() + "] to world[" + newLevel.getWorld().getName() + "]"); // Leaf - SparklyPaper: Parallel world ticking
-         this.isChangingDimension = true;
-         LevelData levelData = newLevel.getLevelData();
-         this.connection.restartClientLoadTimerAfterRespawn(); // Paper - reset client world load status on cross-dimension teleport
-@@ -1944,6 +1952,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
++        // Leaf start - SparklyPaper: Parallel world ticking
++        final PlayerList playerList = this.server.getPlayerList();
++        ++oldLevel.pwt$dimensionTransfers;
++        ++newLevel.pwt$dimensionTransfers;
++        try {
++            this.isChangingDimension = true;
++            LevelData levelData = newLevel.getLevelData();
++            this.connection.restartClientLoadTimerAfterRespawn(); // Paper - reset client world load status on cross-dimension teleport
++            this.connection.send(new ClientboundRespawnPacket(this.createCommonSpawnInfo(newLevel), ClientboundRespawnPacket.KEEP_ALL_DATA));
++            this.connection.send(new ClientboundChangeDifficultyPacket(levelData.getDifficulty(), levelData.isDifficultyLocked()));
++            playerList.sendPlayerPermissionLevel(this);
++            this.portalProcess = null; // SPIGOT-7785: there is no need to carry this over as it contains the old world/location and we might run into trouble if there is a portal in the same spot in both worlds
++            oldLevel.removePlayerImmediately(this, Entity.RemovalReason.CHANGED_DIMENSION);
++            this.unsetRemoved();
++            ProfilerFiller profiler = Profiler.get();
++            profiler.push("moving");
++            if (oldLevelTypeKey == net.minecraft.world.level.dimension.LevelStem.OVERWORLD && newLevel.getTypeKey() == net.minecraft.world.level.dimension.LevelStem.NETHER) { // CraftBukkit - empty to fall through to null to event
++                this.enteredNetherPosition = this.position();
++            }
++
++            profiler.pop();
++            profiler.push("placing");
++            this.portalPos = org.bukkit.craftbukkit.util.CraftLocation.toBlockPos(exit); // Purpur - Fix stuck in portals
++            this.setServerLevel(newLevel);
++            this.connection.internalTeleport(PositionMoveRotation.of(transition), transition.relatives()); // CraftBukkit - use internal teleport without event
++            this.connection.resetPosition();
++            newLevel.addDuringTeleport(this);
++            profiler.pop();
++        } finally {
++            --newLevel.pwt$dimensionTransfers;
++            --oldLevel.pwt$dimensionTransfers;
++        }
++        // Leaf end - SparklyPaper: Parallel world ticking
+         this.triggerDimensionChangeTriggers(oldLevel);
+         this.stopUsingItem();
+         this.connection.send(new ClientboundPlayerAbilitiesPacket(this.getAbilities()));
+@@ -1944,6 +1961,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
          if (provider == null) {
              return OptionalInt.empty();
          }
@@ -1623,7 +1759,7 @@ index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..e2aaa916a49dc21d215564d0e5f25cf2
  
          if (false && this.containerMenu != this.inventoryMenu) { // CraftBukkit - SPIGOT-6552: Handle inventory closing in CraftEventFactory#callInventoryOpenEventWithTitle(...)
              this.closeContainer();
-@@ -1959,9 +1972,30 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -1959,9 +1981,30 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
              boolean cancelled = false;
              // Paper start - Add titleOverride to InventoryOpenEvent
              final com.mojang.datafixers.util.Pair<net.kyori.adventure.text.Component, AbstractContainerMenu> result = org.bukkit.craftbukkit.event.CraftEventFactory.callInventoryOpenEventWithTitle(this, menu, cancelled);
@@ -1654,7 +1790,7 @@ index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..e2aaa916a49dc21d215564d0e5f25cf2
              if (menu == null && !cancelled) { // Let pre-cancelled events fall through
                  // SPIGOT-5263 - close chest if cancelled
                  if (provider instanceof Container container) {
-@@ -2080,6 +2114,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2080,6 +2123,7 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      }
      @Override
      public void closeContainer(org.bukkit.event.inventory.InventoryCloseEvent.Reason reason) {
@@ -1662,7 +1798,7 @@ index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..e2aaa916a49dc21d215564d0e5f25cf2
          org.bukkit.craftbukkit.event.CraftEventFactory.handleInventoryCloseEvent(this, reason); // CraftBukkit
          // Paper end - Inventory close reason
          this.connection.send(new ClientboundContainerClosePacket(this.containerMenu.containerId));
-@@ -2308,6 +2343,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+@@ -2308,6 +2352,11 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
      }
  
      public void restoreFrom(final ServerPlayer oldPlayer, final boolean restoreAll) {
@@ -1674,8 +1810,100 @@ index 0521c40b48b2bac48bd8c3b111e5ca359b0d242e..e2aaa916a49dc21d215564d0e5f25cf2
          this.wardenSpawnTracker = oldPlayer.wardenSpawnTracker;
          this.chatSession = oldPlayer.chatSession;
          this.gameMode.setGameModeForPlayer(oldPlayer.gameMode.getGameModeForPlayer(), oldPlayer.gameMode.getPreviousGameModeForPlayer());
+diff --git a/net/minecraft/server/packs/repository/PackRepository.java b/net/minecraft/server/packs/repository/PackRepository.java
+index e212c4d31d14728d5612cf84a124fafad05ea423..e26728fce6a7202411a0dc772cc996b52af43919 100644
+--- a/net/minecraft/server/packs/repository/PackRepository.java
++++ b/net/minecraft/server/packs/repository/PackRepository.java
+@@ -40,24 +40,85 @@ public class PackRepository {
+     }
+     public void reload(final boolean pendingReload) {
+         // Paper end - add pendingReload flag to determine required pack loading
++        // Leaf start - SparklyPaper: Parallel world ticking
++        this.pwt$apply(this.pwt$scan(), pendingReload);
++    }
++
++    public void pwt$apply(final Map<String, Pack> scanned, final boolean pendingReload) {
+         List<String> currentlySelectedNames = this.selected.stream().map(Pack::getId).collect(ImmutableList.toImmutableList());
+-        this.available = this.discoverAvailable();
++        this.available = this.discoverAvailable(scanned);
++        ++this.pwt$revision;
++        // Leaf end - SparklyPaper: Parallel world ticking
+         this.selected = this.rebuildSelected(currentlySelectedNames, pendingReload); // Paper - add pendingReload flag to determine required pack loading
+     }
+ 
+-    private Map<String, Pack> discoverAvailable() {
++    // Leaf start - SparklyPaper: Parallel world ticking
++    private @Nullable Map<String, Pack> pwt$beforePlugins;
++    private int pwt$revision;
++
++    public int pwt$revision() {
++        return this.pwt$revision;
++    }
++
++    private PackRepository(final PackRepository original, final Map<String, Pack> available, final List<Pack> selected) {
++        this.validator = original.validator;
++        this.sources = original.sources;
++        this.available = available;
++        this.selected = selected;
++    }
++
++    public PackRepository pwt$withSelection(final List<Pack> selected) {
++        return new PackRepository(this, this.available, List.copyOf(selected));
++    }
++
++    public PackRepository pwt$withIds(final Collection<String> selected) {
++        final PackRepository view = new PackRepository(this, this.available, List.of());
++        view.setSelected(selected, false);
++        return view;
++    }
++
++    public PackRepository pwt$preview(final Map<String, Pack> scanned, final Collection<String> selected) {
++        final Map<String, Pack> preview;
++        if (this.pwt$beforePlugins == null || !pwt$hasDiscoveryHandlers()) {
++            preview = scanned;
++        } else {
++            // Only the owner can approve new IDs when a registrar may filter or replace them.
++            preview = Maps.newTreeMap();
++            this.available.forEach((id, pack) -> {
++                final Pack current = this.pwt$beforePlugins.get(id) == pack ? scanned.get(id) : pack;
++                if (current != null) preview.put(id, current);
++            });
++        }
++        final PackRepository view = new PackRepository(this, ImmutableMap.copyOf(preview), List.of());
++        view.setSelected(selected, false);
++        return view;
++    }
++
++    public Map<String, Pack> pwt$scan() {
+         Map<String, Pack> discovered = Maps.newTreeMap();
+ 
+         for (RepositorySource source : this.sources) {
+             source.loadPacks(pack -> discovered.put(pack.getId(), pack));
+         }
+ 
++        return discovered;
++    }
++
++    private static boolean pwt$hasDiscoveryHandlers() {
++        return ((io.papermc.paper.plugin.lifecycle.event.types.AbstractLifecycleEventType<?, ?, ?>) io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents.DATAPACK_DISCOVERY).hasHandlers();
++    }
++
++    private Map<String, Pack> discoverAvailable(final Map<String, Pack> discovered) {
++        final Map<String, Pack> before = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && pwt$hasDiscoveryHandlers()
++            ? ImmutableMap.copyOf(discovered) : null;
++        // Leaf end - SparklyPaper: Parallel world ticking
+         // Paper start - custom plugin-loaded datapacks
+         final io.papermc.paper.datapack.PaperDatapackRegistrar registrar = new io.papermc.paper.datapack.PaperDatapackRegistrar(this.validator, discovered);
+         io.papermc.paper.plugin.lifecycle.event.LifecycleEventRunner.INSTANCE.callStaticRegistrarEvent(io.papermc.paper.plugin.lifecycle.event.types.LifecycleEvents.DATAPACK_DISCOVERY,
+             registrar,
+             io.papermc.paper.plugin.bootstrap.BootstrapContext.class
+         );
++        this.pwt$beforePlugins = before; // Leaf - SparklyPaper: Parallel world ticking
+         return ImmutableMap.copyOf(registrar.discoveredPacks);
+         // Paper end - custom plugin-loaded datapacks
+     }
 diff --git a/net/minecraft/server/players/PlayerList.java b/net/minecraft/server/players/PlayerList.java
-index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..8aebc8988cb85e47135653ed20d9c1ad45c35947 100644
+index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..d5321ef1d9bf02cbf69ef12f4594eb70c9c3d65e 100644
 --- a/net/minecraft/server/players/PlayerList.java
 +++ b/net/minecraft/server/players/PlayerList.java
 @@ -160,6 +160,7 @@ public abstract class PlayerList {
@@ -1686,14 +1914,20 @@ index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..8aebc8988cb85e47135653ed20d9c1ad
          player.isRealPlayer = true; // Paper
          player.loginTime = System.currentTimeMillis(); // Paper - Replace OfflinePlayer#getLastPlayed
          NameAndId gameProfile = player.nameAndId();
-@@ -618,10 +619,37 @@ public abstract class PlayerList {
+@@ -618,19 +619,39 @@ public abstract class PlayerList {
  
      // Paper start - respawn event
      public ServerPlayer respawn(final ServerPlayer serverPlayer, final boolean keepAllPlayerData, final Entity.RemovalReason removalReason, final org.bukkit.event.player.PlayerRespawnEvent.RespawnReason respawnReason) {
+-        ServerPlayer.RespawnResult result = serverPlayer.findRespawnPositionAndUseSpawnBlock0(!keepAllPlayerData, TeleportTransition.DO_NOTHING, respawnReason);
+-        if (result == null) { // disconnected player during the respawn event
+-            return serverPlayer;
 +        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (!org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
 +            return this.respawnInternal(serverPlayer, keepAllPlayerData, removalReason, respawnReason);
-+        }
+         }
+-        TeleportTransition respawnInfo = result.transition();
+-        Level fromLevel = serverPlayer.level();
+-        // Paper end - respawn event
 +        // Packet handlers use the result immediately; only the void Spigot entry point can defer the request.
 +        if (Thread.currentThread() != this.server.getRunningThread()) {
 +            throw new IllegalStateException("Cannot respawn a player synchronously off the main server thread");
@@ -1714,32 +1948,58 @@ index aa9afec2267dfb7b6669a45b0b8e8472e119cf65..8aebc8988cb85e47135653ed20d9c1ad
 +            && !player.connection.connection.handleConnectionDisconnectOnNextTick;
 +    }
 +
-+    private ServerPlayer respawnInternal(final ServerPlayer serverPlayer, final boolean keepAllPlayerData, final Entity.RemovalReason removalReason, final org.bukkit.event.player.PlayerRespawnEvent.RespawnReason respawnReason) {
++    private void pwt$moveRespawningPlayer(final ServerPlayer serverPlayer, final boolean keepAllPlayerData, final Entity.RemovalReason removalReason,
++                                          final TeleportTransition respawnInfo, final Level fromLevel, final ServerLevel level) {
 +        // Leaf end - SparklyPaper: Parallel world ticking
-         ServerPlayer.RespawnResult result = serverPlayer.findRespawnPositionAndUseSpawnBlock0(!keepAllPlayerData, TeleportTransition.DO_NOTHING, respawnReason);
-         if (result == null) { // disconnected player during the respawn event
-             return serverPlayer;
-         }
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && !this.pwt$canRespawn(serverPlayer)) return serverPlayer; // Leaf - SparklyPaper: Parallel world ticking
-         TeleportTransition respawnInfo = result.transition();
-         Level fromLevel = serverPlayer.level();
-         // Paper end - respawn event
-@@ -631,6 +659,7 @@ public abstract class PlayerList {
-         serverPlayer.level().removePlayerImmediately(serverPlayer, removalReason);
-         ServerLevel level = respawnInfo.newLevel();
+         this.players.remove(serverPlayer);
+         this.playersByName.remove(serverPlayer.getScoreboardName().toLowerCase(java.util.Locale.ROOT)); // Paper
+         this.removeFromSendAllPlayerInfoBuckets(serverPlayer); // Gale - Purpur - spread out sending all player info
+-        serverPlayer.level().removePlayerImmediately(serverPlayer, removalReason);
+-        ServerLevel level = respawnInfo.newLevel();
++        if (!serverPlayer.isRemoved()) serverPlayer.level().removePlayerImmediately(serverPlayer, removalReason); // Leaf - SparklyPaper: Parallel world ticking
          ServerPlayer player = serverPlayer; // Paper - TODO - recreate instance
 +        player.hasTickedAtLeastOnceInNewWorld = false; // Leaf - SparklyPaper: Parallel world ticking
          player.connection = serverPlayer.connection;
          player.restoreFrom(serverPlayer, keepAllPlayerData);
          player.setId(serverPlayer.getId());
-@@ -677,6 +706,7 @@ public abstract class PlayerList {
+@@ -677,7 +698,37 @@ public abstract class PlayerList {
          player.sendPostEffects();
          this.sendLevelInfo(player, level);
          this.sendPlayerPermissionLevel(player);
 +        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.worldSchedulerEnabled()) player.getBukkitEntity().taskScheduler.setPlayerDetached(false); // Leaf - SparklyPaper: Parallel world ticking
          level.addRespawnedPlayer(player);
++    }
++
++    // Leaf start - SparklyPaper: Parallel world ticking
++    private ServerPlayer respawnInternal(final ServerPlayer serverPlayer, final boolean keepAllPlayerData, final Entity.RemovalReason removalReason, final org.bukkit.event.player.PlayerRespawnEvent.RespawnReason respawnReason) {
++        // Leaf end - SparklyPaper: Parallel world ticking
++        ServerPlayer.RespawnResult result = serverPlayer.findRespawnPositionAndUseSpawnBlock0(!keepAllPlayerData, TeleportTransition.DO_NOTHING, respawnReason);
++        if (result == null) { // disconnected player during the respawn event
++            return serverPlayer;
++        }
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && !this.pwt$canRespawn(serverPlayer)) return serverPlayer; // Leaf - SparklyPaper: Parallel world ticking
++        // Leaf start - SparklyPaper: Parallel world ticking
++        // The credits screen can outlive the source world. Only the destination must still be registered.
++        if (!result.transition().newLevel().pwt$isActive()) {
++            result = new ServerPlayer.RespawnResult(TeleportTransition.createDefault(serverPlayer, TeleportTransition.DO_NOTHING), false, false);
++        }
++        final TeleportTransition respawnInfo = result.transition();
++        final ServerLevel fromLevel = serverPlayer.level();
++        final ServerLevel level = respawnInfo.newLevel();
++        ++fromLevel.pwt$dimensionTransfers;
++        ++level.pwt$dimensionTransfers;
++        try {
++            this.pwt$moveRespawningPlayer(serverPlayer, keepAllPlayerData, removalReason, respawnInfo, fromLevel, level);
++        } finally {
++            --level.pwt$dimensionTransfers;
++            --fromLevel.pwt$dimensionTransfers;
++        }
++        final ServerPlayer player = serverPlayer;
++        // Leaf end - SparklyPaper: Parallel world ticking
++        // Paper end - respawn event
          this.players.add(player);
          this.playersByName.put(player.getScoreboardName().toLowerCase(java.util.Locale.ROOT), player); // Paper
+         this.playersByUUID.put(player.getUUID(), player);
 diff --git a/net/minecraft/server/waypoints/ServerWaypointManager.java b/net/minecraft/server/waypoints/ServerWaypointManager.java
 index b9748a392c9f76e61a1b673085b4dd74c007c70d..52d33bf1eae9e85ad7dbaff0a6ca4a379dbd04bd 100644
 --- a/net/minecraft/server/waypoints/ServerWaypointManager.java
@@ -1851,7 +2111,7 @@ index 5b0a515ca93eaa42ae9042d8a6cb43fd471fdb96..8a0495a4a6fe23a327880d6add54ba5d
          return Thread.currentThread() == this.getRunningThread();
      }
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
-index faa5f5910cad539dd636d131e6b50c1a08c55b3e..11fcc6f4aec3edf7bc96168c362bde58f09c73aa 100644
+index faa5f5910cad539dd636d131e6b50c1a08c55b3e..ec1cce127636dfa10c7116b99686f1543c9815ad 100644
 --- a/net/minecraft/world/entity/Entity.java
 +++ b/net/minecraft/world/entity/Entity.java
 @@ -3771,7 +3771,7 @@ public abstract class Entity
@@ -1889,13 +2149,25 @@ index faa5f5910cad539dd636d131e6b50c1a08c55b3e..11fcc6f4aec3edf7bc96168c362bde58
                  return null;
              }
              // Paper end - Call EntityPortalExitEvent
-@@ -4356,20 +4357,23 @@ public abstract class Entity
+@@ -4356,20 +4357,35 @@ public abstract class Entity
                  this.stopRiding();
              }
  
 -            return otherDimension ? this.teleportCrossDimension(serverLevel, newLevel, transition) : this.teleportSameDimension(serverLevel, transition);
-+            if (newLevel != serverLevel && !newLevel.pwt$isActive()) return null; // Leaf - SparklyPaper: Parallel world ticking
-+            return otherDimension ? this.teleportCrossDimension(serverLevel, newLevel, transition, portalGuard) : this.teleportSameDimension(serverLevel, transition, portalGuard); // Leaf - SparklyPaper: Parallel world ticking
++            // Leaf start - SparklyPaper: Parallel world ticking
++            if (this.isRemoved() || this.level() != serverLevel || !serverLevel.pwt$isActive() || newLevel != serverLevel && !newLevel.pwt$isActive()) return null;
++            if (!otherDimension) return this.teleportSameDimension(serverLevel, transition, portalGuard);
++            if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(newLevel, "Cannot teleport entity to another world off-main, from world[" + serverLevel.getWorld().getName() + "] to world[" + newLevel.getWorld().getName() + "]");
++            // Passenger and leash callbacks can unload either world halfway through the transfer.
++            ++serverLevel.pwt$dimensionTransfers;
++            ++newLevel.pwt$dimensionTransfers;
++            try {
++                return this.teleportCrossDimension(serverLevel, newLevel, transition, portalGuard);
++            } finally {
++                --newLevel.pwt$dimensionTransfers;
++                --serverLevel.pwt$dimensionTransfers;
++            }
++            // Leaf end - SparklyPaper: Parallel world ticking
          } else {
              return null;
          }
@@ -1915,26 +2187,38 @@ index faa5f5910cad539dd636d131e6b50c1a08c55b3e..11fcc6f4aec3edf7bc96168c362bde58
          if (!transition.asPassenger()) {
              this.sendTeleportTransitionToPlayers(level, transition);
          }
-@@ -4379,13 +4383,17 @@ public abstract class Entity
+@@ -4379,13 +4395,16 @@ public abstract class Entity
          return this;
      }
  
 -    private @Nullable Entity teleportCrossDimension(final ServerLevel oldLevel, final ServerLevel newLevel, final TeleportTransition transition) {
 +    private @Nullable Entity teleportCrossDimension(final ServerLevel oldLevel, final ServerLevel newLevel, final TeleportTransition transition, final org.dreeam.leaf.async.world.ParallelPortal.@Nullable TeleportGuard portalGuard) { // Leaf - SparklyPaper: Parallel world ticking
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(newLevel, "Cannot teleport entity to another world off-main, from world[" + oldLevel.getWorld().getName() + "] to world[" + newLevel.getWorld().getName() + "]"); // Leaf - SparklyPaper: Parallel world ticking
          List<Entity> oldPassengers = this.getPassengers();
          List<Entity> newPassengers = new ArrayList<>(oldPassengers.size());
          this.ejectPassengers();
-+        if (portalGuard != null && portalGuard.isStale(this)) return null; // Leaf - SparklyPaper: Parallel world ticking
++        if (this.isRemoved() || this.level() != oldLevel || portalGuard != null && portalGuard.isStale(this)) return null; // Leaf - SparklyPaper: Parallel world ticking
  
 +        // Once a passenger has crossed, abandoning the vehicle would split the group.
          for (Entity passenger : oldPassengers) {
              Entity newPassenger = passenger.teleport(this.calculatePassengerTransition(transition, passenger));
-+            if (portalGuard != null && (this.isRemoved() || this.level() != oldLevel)) return null; // Leaf - SparklyPaper: Parallel world ticking
++            if (this.isRemoved() || this.level() != oldLevel) return null; // Leaf - SparklyPaper: Parallel world ticking
              if (newPassenger != null) {
                  newPassengers.add(newPassenger);
              }
-@@ -5491,7 +5499,10 @@ public abstract class Entity
+@@ -4402,6 +4421,12 @@ public abstract class Entity
+         // Paper start - Fix item duplication and teleport issues
+         if (this instanceof Leashable leashable) {
+             leashable.dropLeash(); // Paper drop lead
++            // Leaf start - SparklyPaper: Parallel world ticking
++            if (this.isRemoved() || this.level() != oldLevel) {
++                profiler.pop();
++                return null;
++            }
++            // Leaf end - SparklyPaper: Parallel world ticking
+         }
+         // Paper end - Fix item duplication and teleport issues
+         newEntity.restoreFrom(this);
+@@ -5491,7 +5516,10 @@ public abstract class Entity
       */
      public final void retireScheduler() {
          // we need to force create the bukkit entity so that the scheduler can be retired...

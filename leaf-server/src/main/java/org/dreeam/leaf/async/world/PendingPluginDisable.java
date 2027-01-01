@@ -10,6 +10,7 @@ public final class PendingPluginDisable implements AutoCloseable {
 
     private final Plugin plugin;
     private boolean disabling;
+    private boolean reenable;
 
     private PendingPluginDisable(final Plugin plugin) {
         this.plugin = plugin;
@@ -33,10 +34,23 @@ public final class PendingPluginDisable implements AutoCloseable {
     }
 
     public static synchronized PendingPluginDisable request(final Plugin plugin) {
-        if (get(plugin) != null) return null;
+        final PendingPluginDisable pending = get(plugin);
+        if (pending != null) {
+            pending.setReenable(false);
+            return null;
+        }
         final PendingPluginDisable request = new PendingPluginDisable(plugin);
         REQUESTS.add(request);
         return request;
+    }
+
+    public void setReenable(final boolean reenable) {
+        // PluginDisableEvent runs before JavaPlugin clears its enabled flag; onDisable runs after it.
+        if (!reenable || !this.disabling || !this.plugin.isEnabled()) this.reenable = reenable;
+    }
+
+    public boolean shouldReenable() {
+        return this.reenable;
     }
 
     // The plugin manager holds its monitor across callbacks, but onDisable can re-enter it.

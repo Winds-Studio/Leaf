@@ -240,41 +240,50 @@ index 69cdd304d255d52c9b7dc9b6a33ffdb630b79abe..64a33c6b3e5ddc232b19bd6b0a9787b1
 +    // Leaf end - SparklyPaper: Parallel world ticking
  }
 diff --git a/src/main/java/io/papermc/paper/datapack/PaperDatapack.java b/src/main/java/io/papermc/paper/datapack/PaperDatapack.java
-index bbd709529c58d8b690f56c6f523008d7a04bfbcd..2dbbb94eec67fbd3d58bbefbe23ffb86403af1d8 100644
+index bbd709529c58d8b690f56c6f523008d7a04bfbcd..a4101335feb96fce0ba8675588f25c4370514fea 100644
 --- a/src/main/java/io/papermc/paper/datapack/PaperDatapack.java
 +++ b/src/main/java/io/papermc/paper/datapack/PaperDatapack.java
-@@ -29,20 +29,39 @@ public class PaperDatapack extends PaperDiscoveredDatapack implements Datapack {
+@@ -29,20 +29,46 @@ public class PaperDatapack extends PaperDiscoveredDatapack implements Datapack {
      @Override
      public void setEnabled(final boolean enabled) {
          final MinecraftServer server = MinecraftServer.getServer();
 -        final List<Pack> enabledPacks = new ArrayList<>(server.getPackRepository().getSelectedPacks());
 -        final Pack packToChange = server.getPackRepository().getPack(this.getName());
+-        if (packToChange == null) {
+-            throw new IllegalStateException("Cannot toggle state of pack that doesn't exist: " + this.getName());
+-        }
+-        if (enabled == enabledPacks.contains(packToChange)) {
 +        // Leaf start - SparklyPaper: Parallel world ticking
 +        setEnabled(server, this.getName(), enabled);
 +    }
 +
 +    private static void setEnabled(final MinecraftServer server, final String id, final boolean enabled) {
-+        final Pack packToChange = server.getPackRepository().getPack(id);
-         if (packToChange == null) {
--            throw new IllegalStateException("Cannot toggle state of pack that doesn't exist: " + this.getName());
-+            throw new IllegalStateException("Cannot toggle state of pack that doesn't exist: " + id);
-         }
--        if (enabled == enabledPacks.contains(packToChange)) {
 +        final var pending = server.pwt$pendingReloads();
 +        if (pending != null) {
 +            synchronized (pending) {
-+                final List<Pack> selected = new ArrayList<>(pending.selected());
-+                if (enabled != selected.contains(packToChange)) {
-+                    updateSelection(selected, packToChange, enabled);
-+                    pending.change(selected, () -> setEnabled(server, id, enabled));
++                final var view = pending.view();
++                final Pack pack = requirePack(view, id);
++                final boolean change = enabled != view.getSelectedPacks().contains(pack);
++                // Discovery can still change the selection before an owner callback returns.
++                if (change || server.pwt$isDiscovering()) {
++                    final List<Pack> selected = new ArrayList<>(view.getSelectedPacks());
++                    if (change) updateSelection(selected, pack, enabled);
++                    pending.change(id, selected, () -> setEnabled(server, id, enabled));
 +                }
 +            }
              return;
          }
++        final Pack packToChange = requirePack(server.getPackRepository(), id);
 +        final List<Pack> enabledPacks = new ArrayList<>(server.getPackRepository().getSelectedPacks());
 +        if (enabled == enabledPacks.contains(packToChange)) return;
 +        updateSelection(enabledPacks, packToChange, enabled);
 +        server.reloadResources(enabledPacks.stream().map(Pack::getId).toList(), ServerResourcesReloadedEvent.Cause.PLUGIN);
++    }
++
++    private static Pack requirePack(final net.minecraft.server.packs.repository.PackRepository repository, final String id) {
++        final Pack pack = repository.getPack(id);
++        if (pack == null) throw new IllegalStateException("Cannot toggle state of pack that doesn't exist: " + id);
++        return pack;
 +    }
 +
 +    private static void updateSelection(final List<Pack> enabledPacks, final Pack packToChange, final boolean enabled) {
@@ -289,51 +298,55 @@ index bbd709529c58d8b690f56c6f523008d7a04bfbcd..2dbbb94eec67fbd3d58bbefbe23ffb86
  
      @Override
 diff --git a/src/main/java/io/papermc/paper/datapack/PaperDatapackManager.java b/src/main/java/io/papermc/paper/datapack/PaperDatapackManager.java
-index c695d1012338ef212e3b5a746cde201e58baa838..128bb910cb0f84c9a22aceabe71458646b4277b0 100644
+index c695d1012338ef212e3b5a746cde201e58baa838..be622a1691459c6b7149a5e73bcea248862ad781 100644
 --- a/src/main/java/io/papermc/paper/datapack/PaperDatapackManager.java
 +++ b/src/main/java/io/papermc/paper/datapack/PaperDatapackManager.java
-@@ -20,27 +20,41 @@ public class PaperDatapackManager implements DatapackManager {
+@@ -20,27 +20,42 @@ public class PaperDatapackManager implements DatapackManager {
  
      @Override
      public void refreshPacks() {
+-        this.repository.reload();
 +        // Leaf start - SparklyPaper: Parallel world ticking
 +        final var pending = net.minecraft.server.MinecraftServer.getServer().pwt$pendingReloads();
 +        if (pending != null) {
-+            pending.enqueue(this.repository::reload);
++            pending.refresh(null);
 +            return;
 +        }
 +        // Leaf end - SparklyPaper: Parallel world ticking
-         this.repository.reload();
-     }
- 
-+    // Leaf start - SparklyPaper: Parallel world ticking
-+    private Collection<Pack> selectedPacks() {
-+        final var pending = net.minecraft.server.MinecraftServer.getServer().pwt$pendingReloads();
-+        return pending == null ? this.repository.getSelectedPacks() : pending.selected();
++        net.minecraft.server.MinecraftServer.getServer().pwt$discoverPacks(this.repository.pwt$scan(), null); // Leaf - SparklyPaper: Parallel world ticking
 +    }
-+    // Leaf end - SparklyPaper: Parallel world ticking
 +
++    // Leaf start - SparklyPaper: Parallel world ticking
++    private PackRepository view() {
++        final var pending = net.minecraft.server.MinecraftServer.getServer().pwt$pendingReloads();
++        return pending == null ? this.repository : pending.view();
+     }
++    // Leaf end - SparklyPaper: Parallel world ticking
+ 
      @Override
      public @Nullable Datapack getPack(final String name) {
-         final @Nullable Pack pack = this.repository.getPack(name);
+-        final @Nullable Pack pack = this.repository.getPack(name);
++        final PackRepository view = this.view(); // Leaf - SparklyPaper: Parallel world ticking
++        final @Nullable Pack pack = view.getPack(name); // Leaf - SparklyPaper: Parallel world ticking
          if (pack == null) {
              return null;
          }
 -        return new PaperDatapack(pack, this.repository.getSelectedPacks().contains(pack));
-+        return new PaperDatapack(pack, this.selectedPacks().contains(pack)); // Leaf - SparklyPaper: Parallel world ticking
++        return new PaperDatapack(pack, view.getSelectedPacks().contains(pack)); // Leaf - SparklyPaper: Parallel world ticking
      }
  
      @Override
      public Collection<Datapack> getPacks() {
 -        final Collection<Pack> enabledPacks = this.repository.getSelectedPacks();
-+        final Collection<Pack> enabledPacks = this.selectedPacks(); // Leaf - SparklyPaper: Parallel world ticking
-         return transformPacks(this.repository.getAvailablePacks(), enabledPacks::contains);
+-        return transformPacks(this.repository.getAvailablePacks(), enabledPacks::contains);
++        final PackRepository view = this.view(); // Leaf - SparklyPaper: Parallel world ticking
++        return transformPacks(view.getAvailablePacks(), view.getSelectedPacks()::contains); // Leaf - SparklyPaper: Parallel world ticking
      }
  
      @Override
      public Collection<Datapack> getEnabledPacks() {
 -        return transformPacks(this.repository.getSelectedPacks(), _ -> true);
-+        return transformPacks(this.selectedPacks(), _ -> true); // Leaf - SparklyPaper: Parallel world ticking
++        return transformPacks(this.view().getSelectedPacks(), _ -> true); // Leaf - SparklyPaper: Parallel world ticking
      }
  
      private static Collection<Datapack> transformPacks(final Collection<Pack> packs, final Predicate<Pack> enabled) {
@@ -358,23 +371,28 @@ index f9a2c55a354c877749db3f92956de802ae575788..e6ada2b774795eb28da86fb571c709d3
      }
  }
 diff --git a/src/main/java/io/papermc/paper/plugin/manager/PaperPluginInstanceManager.java b/src/main/java/io/papermc/paper/plugin/manager/PaperPluginInstanceManager.java
-index 7b520d3955f271d1dc8b38c3c0fdf0acd3a521a5..3bdd7dfac295230bdb1b97409e350ff0b79b144d 100644
+index 7b520d3955f271d1dc8b38c3c0fdf0acd3a521a5..22769fe0a5f8f4da42ad47176825a77fcbb4c250 100644
 --- a/src/main/java/io/papermc/paper/plugin/manager/PaperPluginInstanceManager.java
 +++ b/src/main/java/io/papermc/paper/plugin/manager/PaperPluginInstanceManager.java
-@@ -174,6 +174,12 @@ class PaperPluginInstanceManager {
+@@ -170,10 +170,15 @@ class PaperPluginInstanceManager {
+     }
+ 
+     public synchronized void enablePlugin(@NotNull Plugin plugin) {
+-        if (plugin.isEnabled()) {
++        // Leaf start - SparklyPaper: Parallel world ticking
++        final org.dreeam.leaf.async.world.PendingPluginDisable pending = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.worldSchedulerEnabled()
++            ? org.dreeam.leaf.async.world.PendingPluginDisable.get(plugin) : null;
++        if (pending != null) {
++            pending.setReenable(true);
              return;
          }
- 
-+        // Leaf start - SparklyPaper: Parallel world ticking
-+        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.worldSchedulerEnabled()) {
-+            final org.dreeam.leaf.async.world.PendingPluginDisable pending = org.dreeam.leaf.async.world.PendingPluginDisable.get(plugin);
-+            if (pending != null) pending.close();
-+        }
+-
++        if (plugin.isEnabled()) return;
 +        // Leaf end - SparklyPaper: Parallel world ticking
          if (plugin.getPluginMeta() instanceof PluginDescriptionFile) {
              List<Command> bukkitCommands = PluginCommandYamlParser.parse(plugin);
  
-@@ -222,10 +228,45 @@ class PaperPluginInstanceManager {
+@@ -222,10 +227,61 @@ class PaperPluginInstanceManager {
          if (!(plugin instanceof JavaPlugin javaPlugin)) {
              throw new IllegalArgumentException("Only expects java plugins.");
          }
@@ -396,7 +414,7 @@ index 7b520d3955f271d1dc8b38c3c0fdf0acd3a521a5..3bdd7dfac295230bdb1b97409e350ff0
 +                server.scheduleOnMain(() -> {
 +                    synchronized (this) {
 +                        if (org.dreeam.leaf.async.world.PendingPluginDisable.get(plugin) == request) {
-+                            this.disablePlugin(plugin);
++                            this.finishDisable(javaPlugin, request);
 +                        }
 +                    }
 +                });
@@ -407,21 +425,46 @@ index 7b520d3955f271d1dc8b38c3c0fdf0acd3a521a5..3bdd7dfac295230bdb1b97409e350ff0
              return;
          }
  
-+        final org.dreeam.leaf.async.world.PendingPluginDisable pending = worldScheduler ? org.dreeam.leaf.async.world.PendingPluginDisable.get(plugin) : null;
-+        if (pending != null && !pending.beginDisable()) return;
-+        try (pending) {
-+            if (enabled) this.disablePluginNow(javaPlugin);
++        if (!worldScheduler) {
++            if (enabled) this.disablePluginNow(javaPlugin, null);
++            return;
 +        }
++        final var pending = org.dreeam.leaf.async.world.PendingPluginDisable.get(plugin);
++        if (pending != null) pending.setReenable(false);
++        if (enabled) this.finishDisable(javaPlugin, pending != null ? pending : org.dreeam.leaf.async.world.PendingPluginDisable.request(plugin));
 +    }
 +
-+    private void disablePluginNow(final JavaPlugin javaPlugin) {
++    private void finishDisable(final JavaPlugin plugin, final org.dreeam.leaf.async.world.PendingPluginDisable pending) {
++        if (pending == null || !pending.beginDisable()) return;
++        try (pending) {
++            if (plugin.isEnabled()) this.disablePluginNow(plugin, pending);
++        }
++        if (this.shouldRestart(plugin, pending)) this.enablePlugin(plugin);
++    }
++
++    private boolean shouldRestart(final Plugin plugin, final org.dreeam.leaf.async.world.@Nullable PendingPluginDisable pending) {
++        if (pending == null || !pending.shouldReenable()) return false;
++        final net.minecraft.server.MinecraftServer server = net.minecraft.server.MinecraftServer.getServer();
++        return server.isRunning() && !server.isStopped() && !server.hasStopped() && this.getPlugin(plugin.getName()) == plugin;
++    }
++
++    private void disablePluginNow(final JavaPlugin javaPlugin, final org.dreeam.leaf.async.world.@Nullable PendingPluginDisable pending) {
 +        final Plugin plugin = javaPlugin;
 +        // Leaf end - SparklyPaper: Parallel world ticking
 +
          String pluginName = plugin.getPluginMeta().getDisplayName();
  
          try {
-@@ -269,6 +310,19 @@ class PaperPluginInstanceManager {
+@@ -243,7 +299,7 @@ class PaperPluginInstanceManager {
+             FeatureHooks.flushAsyncAppenders();
+ 
+             ClassLoader classLoader = plugin.getClass().getClassLoader();
+-            if (classLoader instanceof ConfiguredPluginClassLoader configuredPluginClassLoader) {
++            if (!this.shouldRestart(plugin, pending) && classLoader instanceof ConfiguredPluginClassLoader configuredPluginClassLoader) { // Leaf - SparklyPaper: Parallel world ticking
+                 try {
+                     configuredPluginClassLoader.close();
+                 } catch (IOException ex) {
+@@ -269,6 +325,22 @@ class PaperPluginInstanceManager {
          // Paper start - Folia schedulers
          try {
              this.server.getGlobalRegionScheduler().cancelTasks(plugin);
@@ -430,6 +473,9 @@ index 7b520d3955f271d1dc8b38c3c0fdf0acd3a521a5..3bdd7dfac295230bdb1b97409e350ff0
 +                final net.minecraft.server.MinecraftServer server = net.minecraft.server.MinecraftServer.getServer();
 +                for (final net.minecraft.server.level.ServerLevel level : server.getAllLevels()) {
 +                    level.pwt$worldTasks.cancelTasks(plugin);
++                }
++                if (Thread.currentThread() == server.getRunningThread() && server.isRunning() && !server.isIteratingOverLevels) {
++                    server.entitySchedulerTickList.cancelWorldTasks(plugin);
 +                }
 +                // Respawning players stay in the main-thread UUID index while temporarily absent from the online list.
 +                final net.minecraft.server.players.PlayerList players = server.getPlayerList();
@@ -468,7 +514,7 @@ index d3b3a8baca013909fa9c6204d964d7d7efeb2719..2c758bb738d98b379ff4712a28c48222
          return this.hasOpenClassloader;
      }
 diff --git a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
-index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..422d2248293f4d57714e2a9a56f2cadb53fe9784 100644
+index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..28f7aa20fa8abd1b914b9245766f277ab56269a7 100644
 --- a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
 +++ b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
 @@ -27,10 +27,8 @@ import java.util.function.Consumer;
@@ -484,7 +530,7 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..422d2248293f4d57714e2a9a56f2cadb
   * </p>
   */
  public final class EntityScheduler {
-@@ -40,28 +38,60 @@ public final class EntityScheduler {
+@@ -40,28 +38,70 @@ public final class EntityScheduler {
       */
      public final CraftEntity entity;
  
@@ -496,6 +542,16 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..422d2248293f4d57714e2a9a56f2cadb
 +    private static final class TaskBatch extends ArrayList<ScheduledTask> implements Deadline {}
 +
 +    private record ScheduledTask(Consumer<? extends Entity> run, Consumer<? extends Entity> retired, boolean worldTask) implements Deadline {
++        boolean cancelFor(final org.bukkit.plugin.Plugin plugin) {
++            if (!this.worldTask) return false;
++            if (this.run instanceof io.papermc.paper.threadedregions.scheduler.ScheduledTask task) {
++                if (task.getOwningPlugin() != plugin) return false;
++                task.cancel();
++                return true;
++            }
++            return this.run instanceof io.papermc.paper.threadedregions.scheduler.FoliaEntityScheduler.ExecuteTask task && task.plugin() == plugin;
++        }
++
 +        boolean cancelIfDisabled() {
 +            if (this.run instanceof io.papermc.paper.threadedregions.scheduler.ScheduledTask task) {
 +                if (task.getOwningPlugin().isEnabled()) return false;
@@ -551,7 +607,7 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..422d2248293f4d57714e2a9a56f2cadb
              final EntitySchedulerTickList prevList = this.scheduledList;
              if (prevList == newTickList) {
                  return;
-@@ -111,7 +141,7 @@ public final class EntityScheduler {
+@@ -111,7 +151,7 @@ public final class EntityScheduler {
       * @throws IllegalStateException If the scheduler is already retired.
       */
      public void retire() {
@@ -560,7 +616,7 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..422d2248293f4d57714e2a9a56f2cadb
              if (this.tickCount == RETIRED_TICK_COUNT) {
                  throw new IllegalStateException("Already retired");
              }
-@@ -121,28 +151,29 @@ public final class EntityScheduler {
+@@ -121,28 +161,29 @@ public final class EntityScheduler {
  
          final Entity thisEntity = this.entity.getHandleRaw();
  
@@ -605,7 +661,7 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..422d2248293f4d57714e2a9a56f2cadb
      }
  
      /**
-@@ -165,7 +196,7 @@ public final class EntityScheduler {
+@@ -165,7 +206,7 @@ public final class EntityScheduler {
              return Boolean.valueOf(this.schedule(run, null, 1L));
          }
  
@@ -614,7 +670,7 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..422d2248293f4d57714e2a9a56f2cadb
              if (this.tickCount == RETIRED_TICK_COUNT) {
                  return Boolean.FALSE;
              }
-@@ -199,16 +230,35 @@ public final class EntityScheduler {
+@@ -199,16 +240,35 @@ public final class EntityScheduler {
       *         since the scheduler has been retired.
       */
      public boolean schedule(final Consumer<? extends Entity> run, final Consumer<? extends Entity> retired, final long delay) {
@@ -655,7 +711,7 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..422d2248293f4d57714e2a9a56f2cadb
  
              if (!this.insideScheduledList && this.scheduledList != null) {
                  this.scheduledList.add(this);
-@@ -228,8 +278,8 @@ public final class EntityScheduler {
+@@ -228,8 +288,8 @@ public final class EntityScheduler {
          final Entity thisEntity = this.entity.getHandleRaw();
  
          TickThread.ensureTickThread(thisEntity, "May not tick entity scheduler asynchronously");
@@ -666,7 +722,7 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..422d2248293f4d57714e2a9a56f2cadb
              if (this.tickCount == RETIRED_TICK_COUNT) {
                  throw new IllegalStateException("Ticking retired scheduler");
              }
-@@ -247,22 +297,41 @@ public final class EntityScheduler {
+@@ -247,22 +307,41 @@ public final class EntityScheduler {
              }
          }
  
@@ -711,12 +767,31 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..422d2248293f4d57714e2a9a56f2cadb
                  ((Consumer<Entity>)task.run).accept(thisEntity);
              } else {
                  // retired synchronously
-@@ -270,7 +339,67 @@ public final class EntityScheduler {
+@@ -270,8 +349,87 @@ public final class EntityScheduler {
                  break;
              }
          }
 +        // Leaf start - SparklyPaper: Parallel world ticking
 +        if (this.deferredWorldTasks != 0) this.deferredWorldTasks = 0;
+     }
+ 
++    private static final ScheduledTask CANCELLED = new ScheduledTask(ignored -> {}, null, true);
++
++    private void cancelWorldTasks(final org.bukkit.plugin.Plugin plugin) {
++        synchronized (this.oneTimeDelayed) {
++            if (this.isRetired()) return;
++            this.oneTimeDelayed.values().removeIf(deadline -> {
++                if (deadline instanceof ScheduledTask task) return task.cancelFor(plugin);
++                final TaskBatch batch = (TaskBatch) deadline;
++                batch.removeIf(task -> task.cancelFor(plugin));
++                return batch.isEmpty();
++            });
++        }
++        // A plugin can restart inside executeTick. Keep the original loop bound and the deferred tail intact.
++        for (int remaining = this.currentlyExecuting.size(); remaining > 0; --remaining) {
++            final ScheduledTask task = this.currentlyExecuting.removeFirst();
++            this.currentlyExecuting.addLast(task.cancelFor(plugin) ? CANCELLED : task);
++        }
 +    }
 +
 +    private void restoreWorldTaskOrder() {
@@ -774,11 +849,24 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..422d2248293f4d57714e2a9a56f2cadb
 +        } else {
 +            task.retire(handle);
 +        }
-     }
++    }
 +    // Leaf end - SparklyPaper: Parallel world ticking
- 
++
      public static final class EntitySchedulerTickList {
  
+         private static final EntityScheduler[] ENTITY_SCHEDULER_ARRAY = new EntityScheduler[0];
+@@ -300,5 +458,11 @@ public final class EntityScheduler {
+                 return ret;
+             }
+         }
++
++        // Leaf start - SparklyPaper: Parallel world ticking
++        public void cancelWorldTasks(final org.bukkit.plugin.Plugin plugin) {
++            for (final EntityScheduler scheduler : this.getAllSchedulers()) scheduler.cancelWorldTasks(plugin);
++        }
++        // Leaf end - SparklyPaper: Parallel world ticking
+     }
+ }
 diff --git a/src/main/java/io/papermc/paper/threadedregions/scheduler/FallbackRegionScheduler.java b/src/main/java/io/papermc/paper/threadedregions/scheduler/FallbackRegionScheduler.java
 index 94056d61a304ee012ae1828a33412516095f996f..aa451c8a9dd28d62d062fe6f48b0b2559200cb4f 100644
 --- a/src/main/java/io/papermc/paper/threadedregions/scheduler/FallbackRegionScheduler.java
@@ -1085,7 +1173,7 @@ index 922d82af5289db65f562da82eb51c0a4eb7a3107..c237304c4e90884e77c6a8a5470e777e
                      final int previousState = this.compareAndExchangeStateVolatile(STATE_EXECUTING, STATE_IDLE);
                      if (previousState == STATE_EXECUTING) {
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
-index 911dac04c9fb0f3d65d2fc120e54a1769b289467..e9f315b6bb1f26c53baad7d52d3da7ce0076c556 100644
+index 911dac04c9fb0f3d65d2fc120e54a1769b289467..cb2a55a2b856be736b81aa859a867180e3533f77 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 @@ -367,6 +367,11 @@ public final class CraftServer implements Server {
@@ -1100,7 +1188,19 @@ index 911dac04c9fb0f3d65d2fc120e54a1769b289467..e9f315b6bb1f26c53baad7d52d3da7ce
          return ca.spottedleaf.moonrise.common.util.TickThread.isTickThread();
      }
      // Paper end - Folia reagion threading API
-@@ -1338,30 +1343,50 @@ public final class CraftServer implements Server {
+@@ -1172,6 +1177,11 @@ public final class CraftServer implements Server {
+ 
+     @Override
+     public World createWorld(WorldCreator creator) {
++        // Leaf start - SparklyPaper: Parallel world ticking
++        if (ca.spottedleaf.moonrise.common.util.TickThread.isServerLevelTickThread()) {
++            throw new IllegalStateException("Cannot create a world from a world tick thread");
++        }
++        // Leaf end - SparklyPaper: Parallel world ticking
+         Preconditions.checkState(this.console.getAllLevels().iterator().hasNext(), "Cannot create additional worlds on STARTUP");
+         //Preconditions.checkState(!this.console.isIteratingOverLevels, "Cannot create a world while worlds are being ticked"); // Paper - Cat - Temp disable. We'll see how this goes.
+         Preconditions.checkArgument(creator != null, "WorldCreator cannot be null");
+@@ -1338,30 +1348,50 @@ public final class CraftServer implements Server {
              return false;
          }
  
@@ -1122,7 +1222,7 @@ index 911dac04c9fb0f3d65d2fc120e54a1769b289467..e9f315b6bb1f26c53baad7d52d3da7ce
  
 -        if (handle.dimension() == net.minecraft.world.level.Level.OVERWORLD) {
 +    private boolean canUnloadWorld(ServerLevel handle) {
-+        return this.console.getLevel(handle.dimension()) == handle && handle.players().isEmpty();
++        return handle.pwt$dimensionTransfers == 0 && this.console.getLevel(handle.dimension()) == handle && handle.players().isEmpty();
 +    }
 +
 +    private boolean unloadWorld0(CraftWorld world, boolean save) {
@@ -1161,7 +1261,7 @@ index 911dac04c9fb0f3d65d2fc120e54a1769b289467..e9f315b6bb1f26c53baad7d52d3da7ce
              handle.getChunkSource().close(save);
              io.papermc.paper.FeatureHooks.closeEntityManager(handle, save); // SPIGOT-6722: close entityManager // Paper - chunk system
          } catch (Exception ex) {
-@@ -1371,6 +1396,19 @@ public final class CraftServer implements Server {
+@@ -1371,6 +1401,19 @@ public final class CraftServer implements Server {
          this.worldsByUUID.remove(world.getUID()); // Gale - MultiPaper - CraftBukkit UUID to world map
          this.worlds.remove(world.getName().toLowerCase(Locale.ROOT));
          this.console.removeLevel(handle);
@@ -1181,7 +1281,7 @@ index 911dac04c9fb0f3d65d2fc120e54a1769b289467..e9f315b6bb1f26c53baad7d52d3da7ce
          return true;
      }
  
-@@ -2839,6 +2877,12 @@ public final class CraftServer implements Server {
+@@ -2839,6 +2882,12 @@ public final class CraftServer implements Server {
  
      @Override
      public void restart() {
@@ -1195,7 +1295,7 @@ index 911dac04c9fb0f3d65d2fc120e54a1769b289467..e9f315b6bb1f26c53baad7d52d3da7ce
      }
  
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
-index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..502f1a616cb063c6188adabaca1d1c2733fb5faf 100644
+index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..45855d46cbcffa18f7095f4670b479ede95177b4 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
 @@ -180,6 +180,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
@@ -1316,7 +1416,7 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..502f1a616cb063c6188adabaca1d1c27
          getHandle().gameEvent(sourceEntity != null ? ((CraftEntity) sourceEntity).getHandle(): null, net.minecraft.core.registries.BuiltInRegistries.GAME_EVENT.get(org.bukkit.craftbukkit.util.CraftNamespacedKey.toMinecraft(gameEvent.getKey())).orElseThrow(), org.bukkit.craftbukkit.util.CraftVector.toBlockPos(position));
      }
      // Paper end
-@@ -2099,27 +2134,151 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -2099,27 +2134,159 @@ public class CraftWorld extends CraftRegionAccessor implements World {
      }
      // Spigot end
      // Paper start
@@ -1432,6 +1532,14 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..502f1a616cb063c6188adabaca1d1c27
 +            });
 +        }
 +        return request;
++    }
++
++    @Override
++    @Deprecated
++    public void getChunkAtAsync(int x, int z, @NotNull World.ChunkLoadCallback cb) {
++        this.pwt$scheduleChunk(x, z, true, false, chunk -> {
++            if (chunk != null) cb.accept(asCraftChunk(chunk));
++        });
 +    }
 +
      @Override
@@ -1955,10 +2063,10 @@ index ec3343ecbe68b1c2a33f85edb3b527363affa9ba..9154493d7ae886b8a3c4f2c835080594
  
          // Modelled off Player#hasCorrectToolForDrops
 diff --git a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
-index b24679ffff9aeca8b2fe396417218aae6e20079f..6b0c90de137c2464cc2bfe508b4d4a0132ef0fab 100644
+index b24679ffff9aeca8b2fe396417218aae6e20079f..098497e539019d00db16cd28ea941c376b30a25c 100644
 --- a/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
 +++ b/src/main/java/org/bukkit/craftbukkit/entity/CraftEntity.java
-@@ -1222,24 +1222,33 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
+@@ -1222,24 +1222,34 @@ public abstract class CraftEntity implements org.bukkit.entity.Entity {
          Location locationClone = location.clone(); // clone so we don't need to worry about mutations after this call.
  
          ServerLevel world = ((CraftWorld)locationClone.getWorld()).getHandle();
@@ -1987,7 +2095,8 @@ index b24679ffff9aeca8b2fe396417218aae6e20079f..6b0c90de137c2464cc2bfe508b4d4a01
 +            world.loadChunksForMoveAsync(this.getHandle().getBoundingBoxAt(locationClone.getX(), locationClone.getY(), locationClone.getZ()),
 +                this instanceof CraftPlayer ? ca.spottedleaf.concurrentutil.util.Priority.HIGHER : ca.spottedleaf.concurrentutil.util.Priority.NORMAL, chunks ->
 +                    MinecraftServer.getServer().scheduleOnMain(() -> {
-+                        if (!world.getWorld().releaseTeleportRequest(ret) || !world.pwt$isActive()) {
++                        if (!world.getWorld().releaseTeleportRequest(ret) || !world.pwt$isActive()
++                            || !(this.getHandleRaw().level() instanceof ServerLevel source) || !source.pwt$isActive()) {
 +                            ret.complete(false);
 +                            return;
 +                        }
@@ -2300,3 +2409,98 @@ index 2c6137746c3bb545967c73de9311eb7d9cb80d10..9e717e3abec8aab947667e0dfb2c5770
          // Paper start
          if (DISABLE_OLD_API_SUPPORT) {
              return clazz;
+diff --git a/src/main/java/org/bukkit/craftbukkit/util/ServerShutdownThread.java b/src/main/java/org/bukkit/craftbukkit/util/ServerShutdownThread.java
+index 147aca282eab7c3843bb98f2f25ce90e7dc60873..5e52355d2c4e789baf32f5c7080e94e0737c14eb 100644
+--- a/src/main/java/org/bukkit/craftbukkit/util/ServerShutdownThread.java
++++ b/src/main/java/org/bukkit/craftbukkit/util/ServerShutdownThread.java
+@@ -12,6 +12,18 @@ public class ServerShutdownThread extends TickThread {
+         this.server = server;
+     }
+ 
++    // Leaf start - SparklyPaper: Parallel world ticking
++    private static final class WorldShutdown {
++        static final java.util.concurrent.CountDownLatch FINISHED = new java.util.concurrent.CountDownLatch(1);
++    }
++
++    public static boolean awaitWorldShutdown(final MinecraftServer server) throws InterruptedException {
++        if (server.serverLevelTickingSemaphore == null || server.hasFullyShutdown) return true;
++        WorldShutdown.FINISHED.await();
++        return server.hasFullyShutdown;
++    }
++    // Leaf end - SparklyPaper: Parallel world ticking
++
+     @Override
+     public void run() {
+         try {
+@@ -20,7 +32,8 @@ public class ServerShutdownThread extends TickThread {
+ 
+             // If the server hasn't finished starting up yet, give it as much time as it needs to start up and close on its own. This is
+             // assuming that as long as the server thread is running, it isn't deadlocked and will eventually either successfully init or fail and stop running.
+-            while (!server.hasStopped() && !server.hasStarted && server.getRunningThread().isAlive()) {
++            // Leaf - SparklyPaper: Parallel world ticking - the owner joins all worlds and may still be autosaving.
++            while (!server.hasStopped() && (!server.hasStarted || server.pwt$ownsShutdown()) && server.getRunningThread().isAlive()) {
+                 Thread.sleep(100L);
+             }
+ 
+@@ -40,6 +53,7 @@ public class ServerShutdownThread extends TickThread {
+             e.printStackTrace();
+             // Paper end
+         } finally {
++            if (this.server.serverLevelTickingSemaphore != null) WorldShutdown.FINISHED.countDown(); // Leaf - SparklyPaper: Parallel world ticking
+             LoggerShutdown.shutdownLogging();
+         }
+     }
+diff --git a/src/main/java/org/spigotmc/RestartCommand.java b/src/main/java/org/spigotmc/RestartCommand.java
+index f2be113d9032215b824e8189e137d3959ad37127..be320e72b584ee0bdb006576411a2c1bb093141f 100644
+--- a/src/main/java/org/spigotmc/RestartCommand.java
++++ b/src/main/java/org/spigotmc/RestartCommand.java
+@@ -109,6 +109,12 @@ public class RestartCommand extends Command {
+         if (split.length > 0 && new File(split[0]).isFile()) {
+             Thread shutdownHook = new Thread(() -> {
+                 try {
++                    // Leaf start - SparklyPaper: Parallel world ticking
++                    if (!org.bukkit.craftbukkit.util.ServerShutdownThread.awaitWorldShutdown(MinecraftServer.getServer())) {
++                        MinecraftServer.LOGGER.error("Skipping restart because the previous server has not safely closed its worlds");
++                        return;
++                    }
++                    // Leaf end - SparklyPaper: Parallel world ticking
+                     String os = System.getProperty("os.name").toLowerCase(Locale.ENGLISH);
+                     if (os.contains("win")) {
+                         Runtime.getRuntime().exec("cmd /c start " + restartScript);
+diff --git a/src/main/java/org/spigotmc/WatchdogThread.java b/src/main/java/org/spigotmc/WatchdogThread.java
+index cbd8630035060115c291c403d9b84dc33e843d94..f96a2ebc49bd17a48db3b6a9bf1ee89c3f98008e 100644
+--- a/src/main/java/org/spigotmc/WatchdogThread.java
++++ b/src/main/java/org/spigotmc/WatchdogThread.java
+@@ -63,7 +63,10 @@ public class WatchdogThread extends ca.spottedleaf.moonrise.common.util.TickThre
+             Logger logger = Bukkit.getServer().getLogger();
+             long currentTime = WatchdogThread.monotonicMillis();
+             MinecraftServer server = MinecraftServer.getServer();
+-            if (this.lastTick != 0 && this.timeoutTime > 0 && WatchdogThread.hasStarted && (!server.isRunning() || (currentTime > this.lastTick + this.earlyWarningEvery && !DISABLE_WATCHDOG))) { // Paper - add property to disable
++            // Leaf start - SparklyPaper: Parallel world ticking
++            final boolean finishingBatch = !server.isRunning() && server.pwt$ownsShutdown() && currentTime <= this.lastTick + this.timeoutTime;
++            if (!finishingBatch && this.lastTick != 0 && this.timeoutTime > 0 && WatchdogThread.hasStarted && (!server.isRunning() || (currentTime > this.lastTick + this.earlyWarningEvery && !DISABLE_WATCHDOG))) { // Paper - add property to disable
++                // Leaf end - SparklyPaper: Parallel world ticking
+                 boolean isLongTimeout = currentTime > this.lastTick + this.timeoutTime || (!server.isRunning() && !server.hasStopped() && currentTime > this.lastTick + 1000);
+                 // Don't spam early warning dumps
+                 if (!isLongTimeout && (this.earlyWarningEvery <= 0 ||
+@@ -146,12 +149,18 @@ public class WatchdogThread extends ca.spottedleaf.moonrise.common.util.TickThre
+                 if (isLongTimeout) {
+                     if (!server.hasStopped()) {
+                         server.forceTicks = true;
+-                        if (this.restart) {
++                        // Leaf start - SparklyPaper: Parallel world ticking
++                        server.abnormalExit = true;
++                        if (this.restart && (server.serverLevelTickingSemaphore == null || server.isRunning())) {
+                             RestartCommand.addShutdownHook(SpigotConfig.restartScript);
+                         }
+                         // try one last chance to safe shutdown on main in case it 'comes back'
+-                        server.abnormalExit = true;
+                         server.halt(false, this.restart);
++                        if (server.pwt$ownsShutdown()) {
++                            logger.severe("Waiting for the server thread to finish world ticks and save. A permanently stalled server requires administrator intervention.");
++                            break;
++                        }
++                        // Leaf end - SparklyPaper: Parallel world ticking
+                         try {
+                             Thread.sleep(1000);
+                         } catch (InterruptedException e) {
