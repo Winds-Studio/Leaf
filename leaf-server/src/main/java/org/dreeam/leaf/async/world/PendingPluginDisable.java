@@ -3,11 +3,10 @@ package org.dreeam.leaf.async.world;
 import org.bukkit.plugin.Plugin;
 import org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking;
 
-import java.util.Arrays;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 public final class PendingPluginDisable implements AutoCloseable {
-    private static final PendingPluginDisable[] EMPTY = new PendingPluginDisable[0];
-    private static volatile PendingPluginDisable[] requests = EMPTY;
+    private static final CopyOnWriteArrayList<PendingPluginDisable> REQUESTS = new CopyOnWriteArrayList<>();
 
     private final Plugin plugin;
     private boolean disabling;
@@ -23,7 +22,8 @@ public final class PendingPluginDisable implements AutoCloseable {
 
     // PluginBase.equals compares names, including across plugin reloads.
     public static PendingPluginDisable get(final Plugin plugin) {
-        for (final PendingPluginDisable request : requests) {
+        if (REQUESTS.isEmpty()) return null;
+        for (final PendingPluginDisable request : REQUESTS) {
             if (request.plugin == plugin) return request;
         }
         return null;
@@ -32,9 +32,7 @@ public final class PendingPluginDisable implements AutoCloseable {
     public static synchronized PendingPluginDisable request(final Plugin plugin) {
         if (get(plugin) != null) return null;
         final PendingPluginDisable request = new PendingPluginDisable(plugin);
-        final PendingPluginDisable[] next = Arrays.copyOf(requests, requests.length + 1);
-        next[next.length - 1] = request;
-        requests = next;
+        REQUESTS.add(request);
         return request;
     }
 
@@ -47,19 +45,6 @@ public final class PendingPluginDisable implements AutoCloseable {
 
     @Override
     public void close() {
-        synchronized (PendingPluginDisable.class) {
-            final PendingPluginDisable[] current = requests;
-            for (int i = 0; i < current.length; ++i) {
-                if (current[i] != this) continue;
-                if (current.length == 1) {
-                    requests = EMPTY;
-                } else {
-                    final PendingPluginDisable[] next = Arrays.copyOf(current, current.length - 1);
-                    if (i < next.length) next[i] = current[next.length];
-                    requests = next;
-                }
-                return;
-            }
-        }
+        REQUESTS.remove(this);
     }
 }

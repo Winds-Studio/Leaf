@@ -115,7 +115,7 @@ index d3b3a8baca013909fa9c6204d964d7d7efeb2719..d50fb9b0056b4847ea1d3c399f442da6
          return this.hasOpenClassloader;
      }
 diff --git a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
-index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..00674634bd53d667fde4c2b65a18c07e94a375e6 100644
+index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..cdbd15c18e2341148c93543268b0a86b452a6446 100644
 --- a/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
 +++ b/src/main/java/io/papermc/paper/threadedregions/EntityScheduler.java
 @@ -27,10 +27,8 @@ import java.util.function.Consumer;
@@ -274,22 +274,7 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..00674634bd53d667fde4c2b65a18c07e
              if (this.tickCount == RETIRED_TICK_COUNT) {
                  throw new IllegalStateException("Ticking retired scheduler");
              }
-@@ -240,6 +261,14 @@ public final class EntityScheduler {
-                 this.insideScheduledList = false;
-             }
- 
-+            // Leaf start - PWT: Dispatch Folia tasks by world
-+            if (this.awaitingPlayer != null && !thisEntity.isRemoved()) {
-+                for (int i = this.awaitingPlayer.size() - 1; i >= 0; --i) {
-+                    this.currentlyExecuting.addFirst(this.awaitingPlayer.get(i));
-+                }
-+                this.awaitingPlayer = null;
-+            }
-+            // Leaf end - PWT: Dispatch Folia tasks by world
-             if (this.oneTimeDelayed.isEmpty()) {
-                 toRun = null;
-             } else {
-@@ -258,11 +287,24 @@ public final class EntityScheduler {
+@@ -258,11 +279,24 @@ public final class EntityScheduler {
              if (!TickThread.isTickThreadFor(thisEntity)) {
                  // tp has been queued sync by one of the tasks
                  // in this case, we need to delay the tasks for next tick
@@ -314,7 +299,7 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..00674634bd53d667fde4c2b65a18c07e
                  ((Consumer<Entity>)task.run).accept(thisEntity);
              } else {
                  // retired synchronously
-@@ -270,7 +312,56 @@ public final class EntityScheduler {
+@@ -270,7 +304,67 @@ public final class EntityScheduler {
                  break;
              }
          }
@@ -339,10 +324,21 @@ index 6f580f7b1708cda1cb63aea6607e369a6d771d1a..00674634bd53d667fde4c2b65a18c07e
 +    }
 +
 +    public boolean hasWorldTasks() {
-+        return !this.currentlyExecuting.isEmpty();
++        return !this.currentlyExecuting.isEmpty() || (this.awaitingPlayer != null && !this.entity.getHandleRaw().isRemoved());
 +    }
 +
 +    public void runWorldTasks(final net.minecraft.server.level.ServerLevel owner) {
++        // Keep credits callbacks cancellable until main-thread plugin lifecycle work has finished.
++        if (this.awaitingPlayer != null && !this.entity.getHandleRaw().isRemoved()) {
++            synchronized (this.oneTimeDelayed) {
++                if (this.awaitingPlayer != null && !this.isRetired()) {
++                    for (int i = this.awaitingPlayer.size() - 1; i >= 0; --i) {
++                        this.currentlyExecuting.addFirst(this.awaitingPlayer.get(i));
++                    }
++                    this.awaitingPlayer = null;
++                }
++            }
++        }
 +        while (!this.currentlyExecuting.isEmpty() && !this.isRetired()) {
 +            final Entity handle = this.entity.getHandleRaw();
 +            if (!this.currentlyExecuting.getFirst().worldTask || handle.level() != owner) {
@@ -650,7 +646,7 @@ index 922d82af5289db65f562da82eb51c0a4eb7a3107..d8ed6c98708153974096aa841ab85e06
                      final int previousState = this.compareAndExchangeStateVolatile(STATE_EXECUTING, STATE_IDLE);
                      if (previousState == STATE_EXECUTING) {
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftServer.java b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
-index dfb296af4c43168e061e6babed19a11bc4ff1a96..d0d80b8cb43a7fcc5b6035584f4c112e25b4daed 100644
+index dfb296af4c43168e061e6babed19a11bc4ff1a96..b24f5962bfb6b73f62fca25a68705d215ef9192a 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftServer.java
 @@ -368,6 +368,11 @@ public final class CraftServer implements Server {
@@ -726,11 +722,12 @@ index dfb296af4c43168e061e6babed19a11bc4ff1a96..d0d80b8cb43a7fcc5b6035584f4c112e
              handle.getChunkSource().close(save);
              io.papermc.paper.FeatureHooks.closeEntityManager(handle, save); // SPIGOT-6722: close entityManager // Paper - chunk system
          } catch (Exception ex) {
-@@ -1373,6 +1398,18 @@ public final class CraftServer implements Server {
+@@ -1373,6 +1398,19 @@ public final class CraftServer implements Server {
          this.worldsByUUID.remove(world.getUID()); // Gale - MultiPaper - CraftBukkit UUID to world map
          this.worlds.remove(world.getName().toLowerCase(Locale.ROOT));
          this.console.removeLevel(handle);
 +        // Leaf start - PWT: Dispatch Folia tasks by world
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) world.closeChunkRequests();
 +        if (handle.pwt$worldTasks != null) {
 +            // Closing the chunk system does not remove every entity or retire its scheduler.
 +            for (final net.minecraft.world.entity.Entity entity : io.papermc.paper.FeatureHooks.getAllEntities(handle)) {

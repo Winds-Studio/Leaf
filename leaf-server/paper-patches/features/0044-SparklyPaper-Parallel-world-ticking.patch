@@ -277,7 +277,7 @@ index 911dac04c9fb0f3d65d2fc120e54a1769b289467..c7209d8e86bc08314e155e3194334294
      }
  
 diff --git a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
-index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..6fd7ff151e59b641a026cd0a433cc559ed4b9f5b 100644
+index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..577830da51c9cf6b1c4e82339a6deacfc6933885 100644
 --- a/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
 +++ b/src/main/java/org/bukkit/craftbukkit/CraftWorld.java
 @@ -180,6 +180,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
@@ -398,11 +398,30 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..6fd7ff151e59b641a026cd0a433cc559
          getHandle().gameEvent(sourceEntity != null ? ((CraftEntity) sourceEntity).getHandle(): null, net.minecraft.core.registries.BuiltInRegistries.GAME_EVENT.get(org.bukkit.craftbukkit.util.CraftNamespacedKey.toMinecraft(gameEvent.getKey())).orElseThrow(), org.bukkit.craftbukkit.util.CraftVector.toBlockPos(position));
      }
      // Paper end
-@@ -2099,18 +2134,62 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -2099,18 +2134,92 @@ public class CraftWorld extends CraftRegionAccessor implements World {
      }
      // Spigot end
      // Paper start
 +    // Leaf start - SparklyPaper: Parallel world ticking
++    private volatile @Nullable Set<ChunkLoadRequest> pendingChunkLoads =
++        org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? java.util.concurrent.ConcurrentHashMap.newKeySet() : null;
++
++    void closeChunkRequests() {
++        final Set<ChunkLoadRequest> pending = this.pendingChunkLoads;
++        this.pendingChunkLoads = null;
++        if (pending == null) return;
++
++        // Cancellation invokes dependent stages inline. They must not wait for the next request in the same batch.
++        final net.minecraft.server.MinecraftServer server = this.server.getServer();
++        final boolean previous = server.pwt$finishingWorldBatch;
++        server.pwt$finishingWorldBatch = true;
++        try {
++            for (final ChunkLoadRequest request : pending) request.cancel(false);
++        } finally {
++            server.pwt$finishingWorldBatch = previous;
++        }
++    }
++
 +    private static final class ChunkLoadRequest extends org.dreeam.leaf.async.world.ChunkLoadFuture<Chunk> implements ServerLevel.PwtChunkCallback<ChunkAccess> {
 +        private boolean inline;
 +
@@ -435,11 +454,22 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..6fd7ff151e59b641a026cd0a433cc559
 +        // Only the owner may complete inline, and only before the scheduling call returns.
 +        final ca.spottedleaf.moonrise.common.util.TickThread.ServerLevelTickThread thread = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
 +        final ChunkLoadRequest request = new ChunkLoadRequest();
++        final Set<ChunkLoadRequest> pending = this.pendingChunkLoads;
++        if (pending == null) {
++            request.cancel(false);
++            return request;
++        }
 +        request.inline = thread != null && thread.currentTickingServerLevel == this.world;
 +        try {
 +            this.pwt$scheduleChunk(x, z, gen, urgent, request);
 +        } finally {
 +            if (request.inline) request.inline = false;
++        }
++        if (!request.isDone()) {
++            pending.add(request);
++            request.whenComplete((chunk, failure) -> pending.remove(request));
++            // An async caller may have missed the final drain while submitting to the world queue.
++            if (this.pendingChunkLoads == null) request.cancel(false);
 +        }
 +        return request;
 +    }
@@ -465,7 +495,7 @@ index 9d0e76bf529ca5c84bfdba4b06577cd48ec45767..6fd7ff151e59b641a026cd0a433cc559
  
      @Override
      public void getChunksAtAsync(int minX, int minZ, int maxX, int maxZ, boolean urgent, Runnable cb) {
-@@ -2119,7 +2198,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
+@@ -2119,7 +2228,7 @@ public class CraftWorld extends CraftRegionAccessor implements World {
          this.getHandle().loadChunks(
              minX, minZ, maxX, maxZ,
              urgent ? ca.spottedleaf.concurrentutil.util.Priority.HIGHER : ca.spottedleaf.concurrentutil.util.Priority.NORMAL,
