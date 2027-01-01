@@ -165,12 +165,14 @@ public final class ParallelWorldTicker implements AutoCloseable {
     public static final class WorldTasks extends FoliaGlobalRegionScheduler {
         private final ArrayList<EntityScheduler> entities = new ArrayList<>();
 
-        public void runTasks(final ServerLevel level) {
+        public boolean runTasks(final ServerLevel level) {
             try {
-                this.runWorldTick();
+                final boolean ranRegions = this.runWorldTick();
+                if (this.entities.isEmpty()) return ranRegions;
                 for (int i = 0; i < this.entities.size(); ++i) {
                     this.entities.get(i).runWorldTasks(level);
                 }
+                return true;
             } finally {
                 this.entities.clear();
             }

@@ -26,6 +26,7 @@ import java.util.concurrent.*;
 public final class AsyncTracker {
     private static final String THREAD_NAME = "Leaf Async Tracker Thread";
     private static final int QUEUE = 1024;
+    private static final Reference2ReferenceOpenHashMap<ChunkMap.TrackedEntity, TrackerInput> EMPTY_CAPTURE = new Reference2ReferenceOpenHashMap<>(0);
 
     public static @Nullable ThreadPool TRACKER_EXECUTOR;
 
@@ -54,7 +55,12 @@ public final class AsyncTracker {
     }
 
     public void tick(final ServerLevel world, final ReferenceList<Entity> entities) {
-        Reference2ReferenceOpenHashMap<ChunkMap.TrackedEntity, TrackerInput> cap = capture.clone();
+        if (entities.size() == 0 && world.players().isEmpty()) {
+            capture.clear();
+            return;
+        }
+        // Workers only read this snapshot; handlePlayer can populate the next capture through plugin events.
+        final Reference2ReferenceOpenHashMap<ChunkMap.TrackedEntity, TrackerInput> cap = capture.isEmpty() ? EMPTY_CAPTURE : capture.clone();
         capture.clear();
         handlePlayer(world);
         int len = entities.size();

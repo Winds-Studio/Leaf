@@ -16,8 +16,11 @@ public final class PendingPluginDisable implements AutoCloseable {
     }
 
     public static boolean isEnabled(final Plugin plugin) {
-        return plugin.isEnabled()
-            && (!SparklyPaperParallelWorldTicking.worldSchedulerEnabled() || get(plugin) == null);
+        return plugin.isEnabled() && !isPending(plugin);
+    }
+
+    public static boolean isPending(final Plugin plugin) {
+        return SparklyPaperParallelWorldTicking.worldSchedulerEnabled() && get(plugin) != null;
     }
 
     // PluginBase.equals compares names, including across plugin reloads.

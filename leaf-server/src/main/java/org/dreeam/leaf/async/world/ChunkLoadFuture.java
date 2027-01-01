@@ -36,7 +36,7 @@ public class ChunkLoadFuture<T> extends CompletableFuture<T> {
         for (final CompletableFuture<?> input : inputs) {
             if (input instanceof ChunkLoadFuture<?> chunk) {
                 hasChunk = true;
-                if (!chunk.isDone() && !chunk.allowTimedWait) {
+                if (!chunk.canWait(true)) {
                     pending = true;
                     break;
                 }
@@ -50,9 +50,13 @@ public class ChunkLoadFuture<T> extends CompletableFuture<T> {
         return result;
     }
 
+    private boolean canWait(final boolean timed) {
+        return this.isDone() || (timed && this.allowTimedWait);
+    }
+
     private void checkWait(final boolean timed) {
         // The server thread delivers pending completions only after the world ticks have returned.
-        if (this.isDone() || (timed && this.allowTimedWait)) return;
+        if (this.canWait(timed)) return;
         if (TickThread.isServerLevelTickThread()) {
             throw new IllegalStateException("Cannot wait for an incomplete chunk load from a world tick thread");
         }
@@ -70,7 +74,7 @@ public class ChunkLoadFuture<T> extends CompletableFuture<T> {
 
     private <U> CompletableFuture<U> mapping(final CompletableFuture<U> stage, final Executor executor) {
         // Only unary stages preserve the dependency; Bukkit's executor still needs a later heartbeat.
-        ((ChunkLoadFuture<U>) stage).allowTimedWait = (this.isDone() || this.allowTimedWait)
+        ((ChunkLoadFuture<U>) stage).allowTimedWait = this.canWait(true)
             && !(executor instanceof CraftScheduler.MainThreadExecutor);
         return stage;
     }
