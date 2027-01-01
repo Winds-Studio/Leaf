@@ -1,5 +1,6 @@
 package org.dreeam.leaf.world;
 
+import ca.spottedleaf.concurrentutil.map.concurrent.longs.ConcurrentChainedLong2ReferenceHashTable;
 import it.unimi.dsi.fastutil.HashCommon;
 import org.jspecify.annotations.Nullable;
 import org.spigotmc.WatchdogThread;
@@ -7,15 +8,11 @@ import org.spigotmc.WatchdogThread;
 import java.util.Arrays;
 import java.util.concurrent.Future;
 
-/// Optimized chunk map for main thread.
-/// - Single-entry cache: Maintains a fast-access entry cache for the most recently accessed item
-/// - Thread safety: Enforces single-threaded access with runtime checks
-///
-/// This map is designed to be accessed from a single thread at a time.
-/// All mutating operations will throw [IllegalStateException]
-/// if the current thread is not the owning thread.
-///
-/// @see it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap
+/**
+ * ChunkCache is owned by one tick thread at a time. Only the watchdog may bypass write checks during a crash.
+ *
+ * @see it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap
+ */
 public final class ChunkCache<V> {
     private static final long EMPTY_KEY = Long.MIN_VALUE;
     private static final float FACTOR = 0.5F;
@@ -43,23 +40,12 @@ public final class ChunkCache<V> {
         this.thread = thread;
     }
 
-    /// Retrieves the value associated with the specified key.
-    ///
-    /// This method implements a single-entry cache optimization:
-    ///
-    /// If the requested key matches the most recently accessed key,
-    /// the cached value is returned immediately without a hash map lookup.
-    ///
-    /// This method does not perform thread checks for performance reasons.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that the current thread is the owning thread.
-    ///
-    /// @param k The key whose associated value is to be returned
-    /// @return The value associated with the key, or `null` if no mapping exists
-    /// @implNote This method updates the single-entry cache on successful lookups
-    /// @see #isSameThread()
+    /** Only the owner can read the local map, even when the key is absent. */
+    public @Nullable V get(long key, ConcurrentChainedLong2ReferenceHashTable<V> fallback) {
+        return this.isSameThread() ? this.get(key) : fallback.get(key);
+    }
+
+    /** Only the owner may use this unchecked lookup: reads update the single-entry cache. */
     public @Nullable V get(long k) {
         long k1 = this.k1;
         V v1 = this.v1;
@@ -124,13 +110,7 @@ public final class ChunkCache<V> {
         }
     }
 
-    /// Removes the mapping for the specified key from this map.
-    ///
-    /// If the removed key matches the cached key, the single-entry cache is invalidated.
-    ///
-    /// @param k The key whose mapping is to be removed
-    /// @return The previous value associated with the key, or `null` if no mapping existed
-    /// @throws IllegalStateException If the current thread is not the owning thread
+    /** Returns the previous value, or null if the key was absent. */
     public @Nullable V remove(long k) {
         // Safety: throws IllegalStateException for all non-owning threads
         ensureSameThread();
@@ -153,14 +133,7 @@ public final class ChunkCache<V> {
         }
     }
 
-    /// Associates the specified entry in this map.
-    ///
-    /// If the key matches the cached key, the single-entry cache is invalidated.
-    ///
-    /// @param k The key with which the specified value is to be associated
-    /// @param chunk The value to be associated with the specified key
-    /// @return The previous value associated with the key, or null if no mapping existed
-    /// @throws IllegalStateException If the current thread is not the owning thread
+    /** Returns the previous value, or null if the key was absent. */
     public @Nullable V put(long k, V chunk) {
         // Safety: throws IllegalStateException for all non-owning threads
         ensureSameThread();
@@ -178,11 +151,6 @@ public final class ChunkCache<V> {
         return oldValue;
     }
 
-    /// Removes all elements from this map.
-    ///
-    /// This method also clears the single-entry cache.
-    ///
-    /// @throws IllegalStateException If the current thread is not the owning thread
     public void clear() {
         // Safety: throws IllegalStateException for all non-owning threads
         ensureSameThread();
@@ -195,34 +163,15 @@ public final class ChunkCache<V> {
         Arrays.fill(value, null);
     }
 
-    /// Changes the owning thread of this map to the current thread.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure proper happens before relationships
-    /// when transferring ownership between threads.
-    ///
-    /// This should be done through proper synchronization mechanisms like
-    /// [Thread#join()] or [Future#get()].
-    ///
-    /// @implNote This method does not perform synchronization
+    /** Transfers ownership without synchronization; the caller must establish a happens-before edge. */
     public void setThread() {
         this.thread = Thread.currentThread();
     }
 
-    /// Returns whether the current thread is the same as the owning thread.
-    ///
-    /// @return The current thread owns this map
     public boolean isSameThread() {
         return Thread.currentThread() == this.thread;
     }
 
-    /// Ensure that the current thread is the owning thread,
-    /// or the watchdog thread on crash.
-    ///
-    /// @throws IllegalStateException If the current thread is not the owning thread
-    /// @see #isSameThread()
-    /// @see #setThread()
     public void ensureSameThread() {
         if (!isSameThread() && !(Thread.currentThread() instanceof WatchdogThread)) {
             throw new IllegalStateException("Thread failed main thread check: Cannot update chunk status asynchronously, context=thread=" + Thread.currentThread().getName());
