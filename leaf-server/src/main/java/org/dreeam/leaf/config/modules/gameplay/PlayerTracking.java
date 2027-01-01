@@ -1,9 +1,7 @@
 package org.dreeam.leaf.config.modules.gameplay;
 
-import org.dreeam.leaf.config.ConfigCategory;
-import org.dreeam.leaf.config.ConfigModule;
-import org.dreeam.leaf.config.annotations.ConfigClassInfo;
-import org.dreeam.leaf.config.annotations.ConfigInfo;
+import org.dreeam.leaf.config.*;
+import org.dreeam.leaf.config.annotations.*;
 
 @ConfigClassInfo(category = ConfigCategory.GAMEPLAY, name = "player")
 public class PlayerTracking implements ConfigModule {
