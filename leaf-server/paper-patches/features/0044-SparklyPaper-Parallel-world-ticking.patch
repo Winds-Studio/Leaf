@@ -239,6 +239,104 @@ index 69cdd304d255d52c9b7dc9b6a33ffdb630b79abe..64a33c6b3e5ddc232b19bd6b0a9787b1
      }
 +    // Leaf end - SparklyPaper: Parallel world ticking
  }
+diff --git a/src/main/java/io/papermc/paper/datapack/PaperDatapack.java b/src/main/java/io/papermc/paper/datapack/PaperDatapack.java
+index bbd709529c58d8b690f56c6f523008d7a04bfbcd..2dbbb94eec67fbd3d58bbefbe23ffb86403af1d8 100644
+--- a/src/main/java/io/papermc/paper/datapack/PaperDatapack.java
++++ b/src/main/java/io/papermc/paper/datapack/PaperDatapack.java
+@@ -29,20 +29,39 @@ public class PaperDatapack extends PaperDiscoveredDatapack implements Datapack {
+     @Override
+     public void setEnabled(final boolean enabled) {
+         final MinecraftServer server = MinecraftServer.getServer();
+-        final List<Pack> enabledPacks = new ArrayList<>(server.getPackRepository().getSelectedPacks());
+-        final Pack packToChange = server.getPackRepository().getPack(this.getName());
++        // Leaf start - SparklyPaper: Parallel world ticking
++        setEnabled(server, this.getName(), enabled);
++    }
++
++    private static void setEnabled(final MinecraftServer server, final String id, final boolean enabled) {
++        final Pack packToChange = server.getPackRepository().getPack(id);
+         if (packToChange == null) {
+-            throw new IllegalStateException("Cannot toggle state of pack that doesn't exist: " + this.getName());
++            throw new IllegalStateException("Cannot toggle state of pack that doesn't exist: " + id);
+         }
+-        if (enabled == enabledPacks.contains(packToChange)) {
++        final var pending = server.pwt$pendingReloads();
++        if (pending != null) {
++            synchronized (pending) {
++                final List<Pack> selected = new ArrayList<>(pending.selected());
++                if (enabled != selected.contains(packToChange)) {
++                    updateSelection(selected, packToChange, enabled);
++                    pending.change(selected, () -> setEnabled(server, id, enabled));
++                }
++            }
+             return;
+         }
++        final List<Pack> enabledPacks = new ArrayList<>(server.getPackRepository().getSelectedPacks());
++        if (enabled == enabledPacks.contains(packToChange)) return;
++        updateSelection(enabledPacks, packToChange, enabled);
++        server.reloadResources(enabledPacks.stream().map(Pack::getId).toList(), ServerResourcesReloadedEvent.Cause.PLUGIN);
++    }
++
++    private static void updateSelection(final List<Pack> enabledPacks, final Pack packToChange, final boolean enabled) {
++        // Leaf end - SparklyPaper: Parallel world ticking
+         if (enabled) {
+             packToChange.getDefaultPosition().insert(enabledPacks, packToChange, Pack::selectionConfig, false); // modeled off the default /datapack enable logic
+         } else {
+             enabledPacks.remove(packToChange);
+         }
+-        server.reloadResources(enabledPacks.stream().map(Pack::getId).toList(), ServerResourcesReloadedEvent.Cause.PLUGIN);
+     }
+ 
+     @Override
+diff --git a/src/main/java/io/papermc/paper/datapack/PaperDatapackManager.java b/src/main/java/io/papermc/paper/datapack/PaperDatapackManager.java
+index c695d1012338ef212e3b5a746cde201e58baa838..128bb910cb0f84c9a22aceabe71458646b4277b0 100644
+--- a/src/main/java/io/papermc/paper/datapack/PaperDatapackManager.java
++++ b/src/main/java/io/papermc/paper/datapack/PaperDatapackManager.java
+@@ -20,27 +20,41 @@ public class PaperDatapackManager implements DatapackManager {
+ 
+     @Override
+     public void refreshPacks() {
++        // Leaf start - SparklyPaper: Parallel world ticking
++        final var pending = net.minecraft.server.MinecraftServer.getServer().pwt$pendingReloads();
++        if (pending != null) {
++            pending.enqueue(this.repository::reload);
++            return;
++        }
++        // Leaf end - SparklyPaper: Parallel world ticking
+         this.repository.reload();
+     }
+ 
++    // Leaf start - SparklyPaper: Parallel world ticking
++    private Collection<Pack> selectedPacks() {
++        final var pending = net.minecraft.server.MinecraftServer.getServer().pwt$pendingReloads();
++        return pending == null ? this.repository.getSelectedPacks() : pending.selected();
++    }
++    // Leaf end - SparklyPaper: Parallel world ticking
++
+     @Override
+     public @Nullable Datapack getPack(final String name) {
+         final @Nullable Pack pack = this.repository.getPack(name);
+         if (pack == null) {
+             return null;
+         }
+-        return new PaperDatapack(pack, this.repository.getSelectedPacks().contains(pack));
++        return new PaperDatapack(pack, this.selectedPacks().contains(pack)); // Leaf - SparklyPaper: Parallel world ticking
+     }
+ 
+     @Override
+     public Collection<Datapack> getPacks() {
+-        final Collection<Pack> enabledPacks = this.repository.getSelectedPacks();
++        final Collection<Pack> enabledPacks = this.selectedPacks(); // Leaf - SparklyPaper: Parallel world ticking
+         return transformPacks(this.repository.getAvailablePacks(), enabledPacks::contains);
+     }
+ 
+     @Override
+     public Collection<Datapack> getEnabledPacks() {
+-        return transformPacks(this.repository.getSelectedPacks(), _ -> true);
++        return transformPacks(this.selectedPacks(), _ -> true); // Leaf - SparklyPaper: Parallel world ticking
+     }
+ 
+     private static Collection<Datapack> transformPacks(final Collection<Pack> packs, final Predicate<Pack> enabled) {
 diff --git a/src/main/java/io/papermc/paper/plugin/entrypoint/classloader/PaperClassloaderBytecodeModifier.java b/src/main/java/io/papermc/paper/plugin/entrypoint/classloader/PaperClassloaderBytecodeModifier.java
 index f9a2c55a354c877749db3f92956de802ae575788..e6ada2b774795eb28da86fb571c709d3465d3ce0 100644
 --- a/src/main/java/io/papermc/paper/plugin/entrypoint/classloader/PaperClassloaderBytecodeModifier.java

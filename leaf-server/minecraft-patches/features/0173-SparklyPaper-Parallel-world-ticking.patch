@@ -668,7 +668,7 @@ index be66295d5dbbb8f1e80c9518f042824afe90ce29..98a7d38a88227429a092f85a87aeb887
      @Override
      protected void playSound(final BlockSource source) {
 diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
-index 3107836391702720725ee7d872c9f2534de89935..6cbbfae91fca025ba48bd42fd83581ae7a9efc7a 100644
+index 3107836391702720725ee7d872c9f2534de89935..6ef4561af81b239448672667eee35ef7c0cb307a 100644
 --- a/net/minecraft/server/MinecraftServer.java
 +++ b/net/minecraft/server/MinecraftServer.java
 @@ -336,6 +336,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
@@ -679,12 +679,25 @@ index 3107836391702720725ee7d872c9f2534de89935..6cbbfae91fca025ba48bd42fd83581ae
      // Paper start - improve tick loop
      public final ca.spottedleaf.common.time.TickData tickTimes1s  = new ca.spottedleaf.common.time.TickData(java.util.concurrent.TimeUnit.SECONDS.toNanos(1L));
      public final ca.spottedleaf.common.time.TickData tickTimes5s  = new ca.spottedleaf.common.time.TickData(java.util.concurrent.TimeUnit.SECONDS.toNanos(5L));
-@@ -483,6 +484,13 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -483,6 +484,26 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      private long lastMidTickExecute;
      private long lastMidTickExecuteFailure;
  
 +    // Leaf start - SparklyPaper: Parallel world ticking
 +    private org.dreeam.leaf.async.world.@Nullable ParallelWorldTicker pwt$worldTicker;
++
++    private boolean pwt$reloading;
++
++    public org.dreeam.leaf.async.world.ParallelWorldTicker.@Nullable PendingReloads pwt$pendingReloads() {
++        if (this.pwt$worldTicker == null) return null;
++        if (this.isTaskOwner()) {
++            if (!this.pwt$reloading) return null;
++        } else {
++            final var worker = ca.spottedleaf.moonrise.common.util.TickThread.currentServerLevelTickThread();
++            if (worker == null || worker.currentTickingServerLevel == null) return null;
++        }
++        return this.pwt$worldTicker.pendingReloads();
++    }
 +
 +    public boolean pwt$finishingWorldBatch;
 +    public boolean pwt$deliveringChunkCallbacks;
@@ -693,7 +706,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6cbbfae91fca025ba48bd42fd83581ae
      private boolean tickMidTickTasks() {
          // give all worlds a fair chance at by targeting them all.
          // if we execute too many tasks, that's fine - we have logic to correctly handle overuse of allocated time.
-@@ -506,6 +514,29 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -506,6 +527,29 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
      @Override
      public final void moonrise$executeMidTickTasks() {
          final long startTime = System.nanoTime();
@@ -723,7 +736,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6cbbfae91fca025ba48bd42fd83581ae
          if ((startTime - this.lastMidTickExecute) <= CHUNK_TASK_QUEUE_BACKOFF_MIN_TIME || (startTime - this.lastMidTickExecuteFailure) <= TASK_EXECUTION_FAILURE_BACKOFF) {
              // it's shown to be bad to constantly hit the queue (chunk loads slow to a crawl), even if no tasks are executed.
              // so, backoff to prevent this
-@@ -1100,6 +1131,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1100,6 +1144,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          // Paper start - rewrite chunk system
          // note: make sure we call deactivateTicketsOnClosing
          for (final ServerLevel world : this.getAllLevels()) {
@@ -736,7 +749,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6cbbfae91fca025ba48bd42fd83581ae
              world.getChunkSource().deactivateTicketsOnClosing();
          }
          // Paper end - rewrite chunk system
-@@ -1241,7 +1278,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1241,7 +1291,14 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          }
          profiler.popPush("moonrise:run_all_chunk");
          // Paper start - rewrite chunk system
@@ -751,7 +764,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6cbbfae91fca025ba48bd42fd83581ae
              profiler.push(world.toString() + " " + world.dimension().identifier()); // keep same formatting from regular tick, see tickChildren
  
              // note: legacy tasks may expect a distance manager update
-@@ -1251,6 +1295,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1251,6 +1308,11 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
              world.getChunkSource().mainThreadProcessor.executeAllRecentInternalTasks();
              profiler.popPush("moonrise:chunk_system_tasks");
              ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)world).moonrise$getChunkTaskScheduler().executeAllRecentlyQueuedMainThreadTasks();
@@ -763,7 +776,16 @@ index 3107836391702720725ee7d872c9f2534de89935..6cbbfae91fca025ba48bd42fd83581ae
              profiler.pop();
  
              profiler.pop(); // world name
-@@ -1828,9 +1877,53 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1521,7 +1583,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         this.waitingForNextTick = true;
+ 
+         try {
+-            this.managedBlock(() -> Util.getNanos() - this.nextTickTimeNanos >= 0L); // Paper - improve tick loop - do not oversleep
++            super.managedBlock(() -> Util.getNanos() - this.nextTickTimeNanos >= 0L); // Paper - improve tick loop - do not oversleep // Leaf - SparklyPaper: Parallel world ticking
+         } finally {
+             this.waitingForNextTick = false;
+         }
+@@ -1828,9 +1890,53 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
  
      public final io.papermc.paper.threadedregions.EntityScheduler.EntitySchedulerTickList entitySchedulerTickList = new io.papermc.paper.threadedregions.EntityScheduler.EntitySchedulerTickList(); // Paper - optimise Folia entity scheduler
  
@@ -817,7 +839,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6cbbfae91fca025ba48bd42fd83581ae
          this.server.getScheduler().mainThreadHeartbeat(); // CraftBukkit
          // Paper start - optimise Folia entity scheduler
          ((io.papermc.paper.threadedregions.scheduler.FoliaGlobalRegionScheduler)org.bukkit.Bukkit.getGlobalRegionScheduler()).tick();
-@@ -1840,6 +1933,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1840,6 +1946,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
              }
  
              scheduler.executeTick();
@@ -825,7 +847,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6cbbfae91fca025ba48bd42fd83581ae
          }
          // Paper end - optimise Folia entity scheduler
          // Paper end - Folia scheduler API
-@@ -1878,28 +1972,38 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1878,28 +1985,38 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          this.updateEffectiveRespawnData();
  
          this.isIteratingOverLevels = true; // Paper - Throw exception on world create while being ticked
@@ -877,7 +899,7 @@ index 3107836391702720725ee7d872c9f2534de89935..6cbbfae91fca025ba48bd42fd83581ae
  
          profiler.popPush("connection");
          this.tickConnection();
-@@ -1989,6 +2093,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+@@ -1989,6 +2106,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
          Map<ResourceKey<Level>, ServerLevel> oldLevels = this.levels;
          Map<ResourceKey<Level>, ServerLevel> newLevels = Maps.newLinkedHashMap(oldLevels);
          newLevels.remove(level.dimension());
@@ -886,6 +908,64 @@ index 3107836391702720725ee7d872c9f2534de89935..6cbbfae91fca025ba48bd42fd83581ae
          this.levels = Collections.unmodifiableMap(newLevels);
      }
      // CraftBukkit end
+@@ -2322,6 +2441,25 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         return this.serverThread;
+     }
+ 
++    // Leaf start - SparklyPaper: Parallel world ticking
++    @Override
++    protected boolean isTaskOwner() {
++        return Thread.currentThread() == this.serverThread;
++    }
++
++    @Override
++    public final boolean executeAllRecentInternalTasks() {
++        if (!this.isTaskOwner()) throw new IllegalStateException("Only the server thread can drain server tasks");
++        return super.executeAllRecentInternalTasks();
++    }
++
++    @Override
++    public void managedBlock(final BooleanSupplier condition) {
++        if (!this.isTaskOwner()) throw new IllegalStateException("Only the server thread can pump server tasks");
++        super.managedBlock(condition);
++    }
++    // Leaf end - SparklyPaper: Parallel world ticking
++
+     public int getCompressionThreshold() {
+         return 256;
+     }
+@@ -2356,6 +2494,31 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         final Collection<String> packsToEnable, final io.papermc.paper.event.server.ServerResourcesReloadedEvent.Cause cause
+     ) {
+         // Paper end - Add ServerResourcesReloadedEvent
++        // Leaf start - SparklyPaper: Parallel world ticking
++        if (this.pwt$worldTicker == null) return this.pwt$reloadResources(packsToEnable, cause);
++        if (!this.isTaskOwner()) {
++            // A world worker cannot wait for a future whose owner is joining that same worker.
++            if (this.isSameThread() || !this.isRunning() || this.hasStopped()) {
++                return CompletableFuture.failedFuture(new IllegalStateException("Resource reload requires the server thread"));
++            }
++            final List<String> ids = List.copyOf(packsToEnable);
++            return this.submit(() -> this.reloadResources(ids, cause)).thenCompose(java.util.function.Function.identity());
++        }
++        if (this.pwt$reloading) {
++            return CompletableFuture.failedFuture(new IllegalStateException("Resource reload already in progress"));
++        }
++        this.pwt$reloading = true;
++        try {
++            return this.pwt$reloadResources(packsToEnable, cause);
++        } finally {
++            this.pwt$reloading = false;
++        }
++    }
++
++    private CompletableFuture<Void> pwt$reloadResources(
++        final Collection<String> packsToEnable, final io.papermc.paper.event.server.ServerResourcesReloadedEvent.Cause cause
++    ) {
++        // Leaf end - SparklyPaper: Parallel world ticking
+         CompletableFuture<Void> result = CompletableFuture.<ImmutableList>supplyAsync(
+                 () -> packsToEnable.stream()
+                     .map(this.packRepository::getPack)
 diff --git a/net/minecraft/server/PlayerAdvancements.java b/net/minecraft/server/PlayerAdvancements.java
 index 288f2654f53585e948e4f9a0f0e06c14a0df228a..7060133527f0b8d0f376b348667d08be4d365aa2 100644
 --- a/net/minecraft/server/PlayerAdvancements.java
@@ -936,6 +1016,162 @@ index 288f2654f53585e948e4f9a0f0e06c14a0df228a..7060133527f0b8d0f376b348667d08be
              if (!progress.isEmpty() || !added.isEmpty() || !removed.isEmpty()) {
                  List<ClientboundUpdateAdvancementsPacket.PositionedAdvancement> convertedAdded = added.stream()
                      .map(ClientboundUpdateAdvancementsPacket.PositionedAdvancement::fromNode)
+diff --git a/net/minecraft/server/commands/DataPackCommand.java b/net/minecraft/server/commands/DataPackCommand.java
+index 0da1e4ada8616af825ddd4678e61246c672f9c4f..bb828b06d28dbd64cf42391a6215029a663ee0fe 100644
+--- a/net/minecraft/server/commands/DataPackCommand.java
++++ b/net/minecraft/server/commands/DataPackCommand.java
+@@ -118,7 +118,7 @@ public class DataPackCommand {
+                                                     c -> enablePack(
+                                                         c.getSource(),
+                                                         getPack(c, "name", true),
+-                                                        (l, p) -> l.add(l.indexOf(getPack(c, "existing", false)) + 1, p)
++                                                        relativeTo(c, true) // Leaf - SparklyPaper: Parallel world ticking
+                                                     )
+                                                 )
+                                         )
+@@ -130,7 +130,7 @@ public class DataPackCommand {
+                                                 .suggests(SELECTED_PACKS)
+                                                 .executes(
+                                                     c -> enablePack(
+-                                                        c.getSource(), getPack(c, "name", true), (l, p) -> l.add(l.indexOf(getPack(c, "existing", false)), p)
++                                                        c.getSource(), getPack(c, "name", true), relativeTo(c, false) // Leaf - SparklyPaper: Parallel world ticking
+                                                     )
+                                                 )
+                                         )
+@@ -219,32 +219,76 @@ public class DataPackCommand {
+         return Command.SINGLE_SUCCESS;
+     }
+ 
+-    private static int enablePack(final CommandSourceStack source, final Pack unopened, final DataPackCommand.Inserter inserter) throws CommandSyntaxException {
+-        PackRepository packRepository = source.getServer().getPackRepository();
+-        List<Pack> selected = Lists.newArrayList(packRepository.getSelectedPacks());
+-        inserter.apply(selected, unopened);
+-        source.sendSuccess(() -> Component.translatable("commands.datapack.modify.enable", unopened.getChatLink(true)), true);
+-        ReloadCommand.reloadPacks(selected.stream().map(Pack::getId).collect(Collectors.toList()), source);
+-        return selected.size();
++    // Leaf start - SparklyPaper: Parallel world ticking
++    private static Inserter relativeTo(final CommandContext<CommandSourceStack> context, final boolean after) {
++        final String anchor = StringArgumentType.getString(context, "existing");
++        final CommandSourceStack source = context.getSource();
++        return (selected, pack) -> selected.add(selected.indexOf(getPack(source, anchor, false)) + (after ? 1 : 0), pack);
++    }
++
++    private static int enablePack(final CommandSourceStack source, final Pack pack, final Inserter inserter) throws CommandSyntaxException {
++        return modifyPack(source, pack, inserter);
++    }
++
++    private static int disablePack(final CommandSourceStack source, final Pack pack) throws CommandSyntaxException {
++        return modifyPack(source, pack, null);
+     }
+ 
+-    private static int disablePack(final CommandSourceStack source, final Pack unopened) {
+-        PackRepository packRepository = source.getServer().getPackRepository();
+-        List<Pack> selected = Lists.newArrayList(packRepository.getSelectedPacks());
+-        selected.remove(unopened);
+-        source.sendSuccess(() -> Component.translatable("commands.datapack.modify.disable", unopened.getChatLink(true)), true);
+-        ReloadCommand.reloadPacks(selected.stream().map(Pack::getId).collect(Collectors.toList()), source);
++    private static int modifyPack(final CommandSourceStack source, final Pack pack, final @org.jspecify.annotations.Nullable Inserter inserter) throws CommandSyntaxException {
++        final var pending = source.getServer().pwt$pendingReloads();
++        final List<Pack> selected;
++        if (pending == null) {
++            selected = editSelection(source.getServer().getPackRepository().getSelectedPacks(), pack, inserter);
++        } else {
++            final String id = pack.getId();
++            synchronized (pending) {
++                selected = editSelection(pending.selected(), pack, inserter);
++                pending.change(selected, () -> {
++                    try {
++                        final Pack current = getPack(source, id, inserter != null);
++                        final List<Pack> updated = editSelection(source.getServer().getPackRepository().getSelectedPacks(), current, inserter);
++                        ReloadCommand.reloadPacks(updated.stream().map(Pack::getId).toList(), source);
++                    } catch (CommandSyntaxException failure) {
++                        source.sendFailure(Component.translatable("commands.reload.failure"));
++                    }
++                });
++            }
++        }
++        final String message = inserter == null ? "commands.datapack.modify.disable" : "commands.datapack.modify.enable";
++        source.sendSuccess(() -> Component.translatable(message, pack.getChatLink(true)), true);
++        if (pending == null) ReloadCommand.reloadPacks(selected.stream().map(Pack::getId).collect(Collectors.toList()), source);
+         return selected.size();
+     }
+ 
++    private static List<Pack> editSelection(final Collection<Pack> current, final Pack pack, final @org.jspecify.annotations.Nullable Inserter inserter) throws CommandSyntaxException {
++        final List<Pack> selected = Lists.newArrayList(current);
++        if (inserter == null) {
++            if (!selected.remove(pack)) throw ERROR_PACK_ALREADY_DISABLED.create(pack.getId());
++        } else {
++            if (selected.contains(pack)) throw ERROR_PACK_ALREADY_ENABLED.create(pack.getId());
++            inserter.apply(selected, pack);
++        }
++        return selected;
++    }
++
++    private static Collection<Pack> refreshPacks(final CommandSourceStack source, final PackRepository repository) {
++        final var pending = source.getServer().pwt$pendingReloads();
++        if (pending == null) {
++            repository.reload();
++            return repository.getSelectedPacks();
++        }
++        pending.enqueue(repository::reload);
++        return pending.selected();
++    }
++    // Leaf end - SparklyPaper: Parallel world ticking
++
+     private static int listPacks(final CommandSourceStack source) {
+         return listEnabledPacks(source) + listAvailablePacks(source);
+     }
+ 
+     private static int listAvailablePacks(final CommandSourceStack source) {
+         PackRepository repository = source.getServer().getPackRepository();
+-        repository.reload();
+-        Collection<Pack> selectedPacks = repository.getSelectedPacks();
++        Collection<Pack> selectedPacks = refreshPacks(source, repository); // Leaf - SparklyPaper: Parallel world ticking
+         Collection<Pack> availablePacks = repository.getAvailablePacks();
+         FeatureFlagSet enabledFeatures = source.enabledFeatures();
+         List<Pack> unselectedPacks = availablePacks.stream()
+@@ -266,8 +310,7 @@ public class DataPackCommand {
+ 
+     private static int listEnabledPacks(final CommandSourceStack source) {
+         PackRepository repository = source.getServer().getPackRepository();
+-        repository.reload();
+-        Collection<? extends Pack> selectedPacks = repository.getSelectedPacks();
++        Collection<? extends Pack> selectedPacks = refreshPacks(source, repository); // Leaf - SparklyPaper: Parallel world ticking
+         if (selectedPacks.isEmpty()) {
+             source.sendSuccess(() -> Component.translatable("commands.datapack.list.enabled.none"), false);
+         } else {
+@@ -283,19 +326,27 @@ public class DataPackCommand {
+     }
+ 
+     private static Pack getPack(final CommandContext<CommandSourceStack> context, final String name, final boolean enabling) throws CommandSyntaxException {
+-        String id = StringArgumentType.getString(context, name);
+-        PackRepository repository = context.getSource().getServer().getPackRepository();
++        // Leaf start - SparklyPaper: Parallel world ticking
++        return getPack(context.getSource(), StringArgumentType.getString(context, name), enabling);
++    }
++
++    private static Pack getPack(final CommandSourceStack source, final String id, final boolean enabling) throws CommandSyntaxException {
++        PackRepository repository = source.getServer().getPackRepository();
++        // Leaf end - SparklyPaper: Parallel world ticking
+         Pack pack = repository.getPack(id);
+         if (pack == null) {
+             throw ERROR_UNKNOWN_PACK.create(id);
+         } else {
+-            boolean enabled = repository.getSelectedPacks().contains(pack);
++            // Leaf start - SparklyPaper: Parallel world ticking
++            final var pending = source.getServer().pwt$pendingReloads();
++            boolean enabled = (pending == null ? repository.getSelectedPacks() : pending.selected()).contains(pack);
++            // Leaf end - SparklyPaper: Parallel world ticking
+             if (enabling && enabled) {
+                 throw ERROR_PACK_ALREADY_ENABLED.create(id);
+             } else if (!enabling && !enabled) {
+                 throw ERROR_PACK_ALREADY_DISABLED.create(id);
+             } else {
+-                FeatureFlagSet availableFeatures = context.getSource().enabledFeatures();
++                FeatureFlagSet availableFeatures = source.enabledFeatures(); // Leaf - SparklyPaper: Parallel world ticking
+                 FeatureFlagSet requestedFeatures = pack.getRequestedFeatures();
+                 if (!enabling && !requestedFeatures.isEmpty() && pack.getPackSource() == PackSource.FEATURE) {
+                     throw ERROR_CANNOT_DISABLE_FEATURE.create(id);
 diff --git a/net/minecraft/server/commands/ForceLoadCommand.java b/net/minecraft/server/commands/ForceLoadCommand.java
 index 9184d989efd2e57f5db59352438b0a4cbb752f8c..1d23687e977599390a339d64c3e8be2dea28a891 100644
 --- a/net/minecraft/server/commands/ForceLoadCommand.java
@@ -956,6 +1192,59 @@ index 9184d989efd2e57f5db59352438b0a4cbb752f8c..1d23687e977599390a339d64c3e8be2d
                  }
              }
  
+diff --git a/net/minecraft/server/commands/ReloadCommand.java b/net/minecraft/server/commands/ReloadCommand.java
+index 80fef4277b9e986c17a4cb895e130726bdb63229..2f5e6cd7004eafa1994e166b461b94814c5e1818 100644
+--- a/net/minecraft/server/commands/ReloadCommand.java
++++ b/net/minecraft/server/commands/ReloadCommand.java
+@@ -39,6 +39,13 @@ public class ReloadCommand {
+ 
+     // CraftBukkit start
+     public static void reload(MinecraftServer server) {
++        // Leaf start - SparklyPaper: Parallel world ticking
++        final var pending = server.pwt$pendingReloads();
++        if (pending != null) {
++            pending.enqueue(() -> reload(server));
++            return;
++        }
++        // Leaf end - SparklyPaper: Parallel world ticking
+         PackRepository packRepository = server.getPackRepository();
+         WorldData worldData = server.getWorldData();
+         Collection<String> selectedIds = packRepository.getSelectedIds();
+@@ -49,15 +56,26 @@ public class ReloadCommand {
+ 
+     public static void register(final CommandDispatcher<CommandSourceStack> dispatcher) {
+         dispatcher.register(Commands.literal("reload").requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS)).executes(s -> {
+-            CommandSourceStack source = s.getSource();
+-            MinecraftServer server = source.getServer();
+-            PackRepository packRepository = server.getPackRepository();
+-            WorldData worldData = server.getWorldData();
+-            Collection<String> currentPacks = packRepository.getSelectedIds();
+-            Collection<String> newSelectedPacks = discoverNewPacks(packRepository, worldData, currentPacks);
+-            source.sendSuccess(() -> Component.translatable("commands.reload.success"), true);
+-            reloadPacks(newSelectedPacks, source);
++            // Leaf start - SparklyPaper: Parallel world ticking
++            final CommandSourceStack source = s.getSource();
++            final var pending = source.getServer().pwt$pendingReloads();
++            if (pending == null) {
++                reloadCommand(source);
++            } else {
++                pending.enqueue(() -> reloadCommand(source));
++            }
+             return 0;
++            // Leaf end - SparklyPaper: Parallel world ticking
+         }));
+     }
++
++    // Leaf start - SparklyPaper: Parallel world ticking
++    private static void reloadCommand(final CommandSourceStack source) {
++        final MinecraftServer server = source.getServer();
++        final PackRepository repository = server.getPackRepository();
++        final Collection<String> selected = discoverNewPacks(repository, server.getWorldData(), repository.getSelectedIds());
++        source.sendSuccess(() -> Component.translatable("commands.reload.success"), true);
++        reloadPacks(selected, source);
++    }
++    // Leaf end - SparklyPaper: Parallel world ticking
+ }
 diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
 index a67a31e67227c596db6df4f174ab23f45f0c327f..83050773199cf4992978c0e4f4f9e3d6b7039e8e 100644
 --- a/net/minecraft/server/dedicated/DedicatedServer.java
@@ -1526,6 +1815,41 @@ index b9748a392c9f76e61a1b673085b4dd74c007c70d..52d33bf1eae9e85ad7dbaff0a6ca4a37
          if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
          for (ServerPlayer player : this.players) {
              this.createConnection(player, waypoint);
+diff --git a/net/minecraft/util/thread/BlockableEventLoop.java b/net/minecraft/util/thread/BlockableEventLoop.java
+index 5b0a515ca93eaa42ae9042d8a6cb43fd471fdb96..8a0495a4a6fe23a327880d6add54ba5daa161677 100644
+--- a/net/minecraft/util/thread/BlockableEventLoop.java
++++ b/net/minecraft/util/thread/BlockableEventLoop.java
+@@ -39,7 +39,7 @@ public abstract class BlockableEventLoop<R extends Runnable> implements Executor
+     }
+ 
+     // Paper start
+-    public final boolean executeAllRecentInternalTasks() {
++    public boolean executeAllRecentInternalTasks() { // Leaf - SparklyPaper: Parallel world ticking
+         final int pending = this.pendingRunnables.size();
+ 
+         // note: due to possible recursive execution, we may execute more tasks than we want to
+@@ -60,7 +60,7 @@ public abstract class BlockableEventLoop<R extends Runnable> implements Executor
+     }
+ 
+     public boolean runTaskIf(final java.util.function.Predicate<? super R> predicate) {
+-        if (!this.isSameThread()) {
++        if (!this.isTaskOwner()) { // Leaf - SparklyPaper: Parallel world ticking
+             throw new IllegalStateException();
+         }
+ 
+@@ -79,6 +79,12 @@ public abstract class BlockableEventLoop<R extends Runnable> implements Executor
+ 
+     protected abstract boolean shouldRun(final R task);
+ 
++    // Leaf start - SparklyPaper: Parallel world ticking
++    protected boolean isTaskOwner() {
++        return this.isSameThread();
++    }
++    // Leaf end - SparklyPaper: Parallel world ticking
++
+     public boolean isSameThread() {
+         return Thread.currentThread() == this.getRunningThread();
+     }
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
 index faa5f5910cad539dd636d131e6b50c1a08c55b3e..11fcc6f4aec3edf7bc96168c362bde58f09c73aa 100644
 --- a/net/minecraft/world/entity/Entity.java

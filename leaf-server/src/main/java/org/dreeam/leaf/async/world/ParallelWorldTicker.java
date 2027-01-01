@@ -5,12 +5,17 @@ import io.papermc.paper.threadedregions.EntityScheduler;
 import io.papermc.paper.threadedregions.scheduler.FoliaGlobalRegionScheduler;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.packs.repository.Pack;
 import org.dreeam.leaf.config.modules.async.MultithreadedTracker;
 import org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -26,6 +31,7 @@ public final class ParallelWorldTicker implements AutoCloseable {
     private final ArrayList<ServerLevel> submitOrder = new ArrayList<>();
     private final ArrayList<WorldTick> pendingTicks = new ArrayList<>();
     private final ArrayList<EntityScheduler> deferredEntities = new ArrayList<>();
+    private @Nullable PendingReloads pendingReloads;
 
     public ParallelWorldTicker(final MinecraftServer server, final BiConsumer<ServerLevel, BooleanSupplier> tickLevel) {
         this.server = server;
@@ -119,7 +125,55 @@ public final class ParallelWorldTicker implements AutoCloseable {
         }
     }
 
+    public synchronized PendingReloads pendingReloads() {
+        if (this.pendingReloads == null) this.pendingReloads = new PendingReloads(this.server);
+        return this.pendingReloads;
+    }
+
+    public static final class PendingReloads {
+        private static final int MAX_REQUESTS = 64;
+        private final MinecraftServer server;
+        private final ArrayDeque<Runnable> requests = new ArrayDeque<>();
+        private @Nullable List<Pack> selected;
+
+        private PendingReloads(final MinecraftServer server) {
+            this.server = server;
+        }
+
+        public synchronized Collection<Pack> selected() {
+            return this.selected == null ? this.server.getPackRepository().getSelectedPacks() : this.selected;
+        }
+
+        public synchronized void enqueue(final Runnable request) {
+            if (!this.server.isRunning() || this.requests.size() >= MAX_REQUESTS) {
+                throw new IllegalStateException("Server is stopping or the world batch has too many reload requests");
+            }
+            this.requests.addLast(request);
+        }
+
+        // Commands return the projected count immediately; replay the edit, not this snapshot, on the owner.
+        public synchronized void change(final List<Pack> selected, final Runnable request) {
+            this.enqueue(request);
+            this.selected = List.copyOf(selected);
+        }
+
+        private void drain() {
+            while (!this.requests.isEmpty()) {
+                if (!this.server.isRunning() || this.server.hasStopped()) {
+                    MinecraftServer.LOGGER.warn("Discarding {} pending datapack requests on shutdown", this.requests.size());
+                    return;
+                }
+                try {
+                    this.requests.removeFirst().run();
+                } catch (RuntimeException failure) {
+                    MinecraftServer.LOGGER.warn("Failed to apply a deferred datapack change", failure);
+                }
+            }
+        }
+    }
+
     public void discardPending(final Throwable failure) {
+        this.pendingReloads = null;
         if (MultithreadedTracker.enabled) {
             for (final ServerLevel level : this.server.getAllLevels()) level.leaf$asyncTracker.discardPending();
         }
@@ -150,6 +204,9 @@ public final class ParallelWorldTicker implements AutoCloseable {
                 this.server.pwt$finishingWorldBatch = false;
             }
         }
+        // Future.get published all world requests. Reentrant reloads belong to the next batch.
+        final PendingReloads reloads = this.pendingReloads;
+        this.pendingReloads = null;
         this.server.pwt$deliveringChunkCallbacks = true;
         try {
             for (final ServerLevel level : this.server.getAllLevels()) {
@@ -160,6 +217,7 @@ public final class ParallelWorldTicker implements AutoCloseable {
         } finally {
             this.server.pwt$deliveringChunkCallbacks = false;
         }
+        if (reloads != null) reloads.drain();
     }
 
     public static final class WorldTasks extends FoliaGlobalRegionScheduler {
