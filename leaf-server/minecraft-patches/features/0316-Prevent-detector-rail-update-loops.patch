@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HaHaWTH <102713261+HaHaWTH@users.noreply.github.com>
+Date: Tue, 9 Nov 2077 00:00:00 +0800
+Subject: [PATCH] Prevent detector rail update loops
+
+Rail junctions can repeatedly reshape detector rails and exhaust the neighbor update limit.
+Track the feedback through support block notifications so independent updates can still run.
+
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index e42fd8f44061f7eb095cf6659c46661e57af7c55..2fd1e7fffe70e08b2c67cd4d919215d5f6f6a4f6 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1333,6 +1333,14 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     public void setBlocksDirty(final BlockPos pos, final BlockState oldState, final BlockState newState) {
+     }
+ 
++    // Leaf start - Prevent detector rail update loops
++    public void leaf$setDetectorRailShape(
++        final BlockPos junctionPos, final BlockState junction, final BlockPos pos, final BlockState oldState, final BlockState newState
++    ) {
++        this.neighborUpdater.leaf$setDetectorRailShape(junctionPos, junction, pos, oldState, newState);
++    }
++    // Leaf end - Prevent detector rail update loops
++
+     public void updateNeighborsAt(final BlockPos pos, final Block sourceBlock, final @Nullable Orientation orientation) {
+     }
+ 
+diff --git a/net/minecraft/world/level/block/RailState.java b/net/minecraft/world/level/block/RailState.java
+index ac2499dd591f56ed9945fa8155d9b6a02bc016f3..07c2d8fef9817326c03137da96449bd8affa639e 100644
+--- a/net/minecraft/world/level/block/RailState.java
++++ b/net/minecraft/world/level/block/RailState.java
+@@ -146,7 +146,7 @@ public class RailState {
+         return this.connectsTo(rail) || this.connections.size() != 2;
+     }
+ 
+-    private void connectTo(final RailState rail) {
++    private void connectTo(final RailState rail, final boolean first) { // Leaf - Prevent detector rail update loops
+         // Paper start - Fix some rails connecting improperly
+         if (!this.isValid() || !rail.isValid()) {
+             return;
+@@ -212,7 +212,15 @@ public class RailState {
+             shape = RailShape.NORTH_SOUTH;
+         }
+ 
++        // Leaf start - Prevent detector rail update loops
++        final BlockState previous = this.state;
+         this.state = this.state.setValue(this.block.getShapeProperty(), shape);
++        if (!first && this.state != previous && this.block == Blocks.DETECTOR_RAIL && rail.block == Blocks.RAIL
++            && this.level.leafConfig().fixes.preventDetectorRailUpdateLoops) {
++            this.level.leaf$setDetectorRailShape(rail.pos, rail.state, this.pos, previous, this.state);
++            return;
++        }
++        // Leaf end - Prevent detector rail update loops
+         this.level.setBlockAndUpdate(this.pos, this.state);
+     }
+ 
+@@ -353,7 +361,7 @@ public class RailState {
+                 if (neighbor != null && neighbor.isValid()) { // Paper - Fix some rails connecting improperly
+                     neighbor.removeSoftConnections();
+                     if (neighbor.canConnectTo(this)) {
+-                        neighbor.connectTo(this);
++                        neighbor.connectTo(this, first); // Leaf - Prevent detector rail update loops
+                     }
+                 }
+             }
+diff --git a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+index 1c7862ae4eaeb4d83e0fb423c86489f534e92be5..aa6ee2a5b83fce0554183d28fd60f61ebcc3a3ff 100644
+--- a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
++++ b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+@@ -65,6 +65,59 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+         this.addAndRun(pos, new CollectingNeighborUpdater.MultiNeighborUpdate(pos.immutable(), block, orientation, skipDirection));
+     }
+ 
++    // Leaf start - Prevent detector rail update loops
++    public void leaf$setDetectorRailShape(
++        final BlockPos junctionPos, final BlockState junction, final BlockPos pos, final BlockState oldState, final BlockState newState
++    ) {
++        if (this.count == 0) {
++            this.level.setBlockAndUpdate(pos, newState);
++            return;
++        }
++
++        final DetectorRailUpdate parent = this.stack.peek() instanceof DetectorRailUpdate update ? update : null;
++        if (parent != null && parent.checkpoint.matches(junctionPos, junction, pos, oldState, newState)) {
++            return;
++        }
++
++        final int start = this.addedThisLayer.size();
++        this.level.setBlockAndUpdate(pos, newState);
++
++        // Only the support block's notification carries this path. Sibling updates must start independent paths.
++        final BlockPos support = pos.below();
++        for (int i = start; i < this.addedThisLayer.size(); i++) {
++            if (this.addedThisLayer.get(i) instanceof MultiNeighborUpdate update
++                && update.sourceBlock == net.minecraft.world.level.block.Blocks.DETECTOR_RAIL && update.sourcePos.equals(support)) {
++                final int depth = parent == null ? 1 : parent.depth + 1;
++                // Brent's cycle detection keeps one checkpoint per path, replacing it at powers of two.
++                final RailTransition checkpoint = parent == null || Integer.bitCount(depth) == 1
++                    ? new RailTransition(junctionPos.asLong(), junction, pos.asLong(), oldState, newState)
++                    : parent.checkpoint;
++                this.addedThisLayer.set(i, new DetectorRailUpdate(update, checkpoint, depth));
++                break;
++            }
++        }
++    }
++
++    private record RailTransition(long junctionPos, BlockState junction, long pos, BlockState oldState, BlockState newState) {
++        boolean matches(final BlockPos junctionPos, final BlockState junction, final BlockPos pos, final BlockState oldState, final BlockState newState) {
++            return this.junctionPos == junctionPos.asLong() && this.junction == junction && this.pos == pos.asLong()
++                && this.oldState == oldState && this.newState == newState;
++        }
++    }
++
++    private record DetectorRailUpdate(MultiNeighborUpdate delegate, RailTransition checkpoint, int depth) implements NeighborUpdates {
++        @Override
++        public boolean runNext(final Level level) {
++            return this.delegate.runNext(level);
++        }
++
++        @Override
++        public void forEachUpdatedPos(final Consumer<BlockPos> output) {
++            this.delegate.forEachUpdatedPos(output);
++        }
++    }
++    // Leaf end - Prevent detector rail update loops
++
+     private void addAndRun(final BlockPos pos, final CollectingNeighborUpdater.NeighborUpdates update) {
+         boolean runningAlready = this.count > 0;
+         boolean tooManyUpdates = this.maxChainedNeighborUpdates >= 0 && this.count >= this.maxChainedNeighborUpdates;
