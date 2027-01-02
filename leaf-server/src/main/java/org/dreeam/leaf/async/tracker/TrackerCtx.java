@@ -26,10 +26,6 @@ import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeMap;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.decoration.ItemFrame;
-import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.MapItem;
-import net.minecraft.world.level.saveddata.maps.MapId;
-import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
 import org.dreeam.leaf.util.map.AttributeInstanceArrayMap;
 import org.jspecify.annotations.NullMarked;
 
@@ -44,6 +40,7 @@ public final class TrackerCtx {
     private final Object2ObjectOpenHashMap<ServerPlayerConnection, ObjectArrayList<Packet<?>>> packets = new Object2ObjectOpenHashMap<>();
     private final ServerLevel world;
     private final ObjectArrayList<ItemFrame> itemFrames = new ObjectArrayList<>();
+    private final ObjectArrayList<ItemFrame> itemFrameViewers = new ObjectArrayList<>();
     private final ObjectArrayList<StopSeen> stopSeen = new ObjectArrayList<>();
     private final ObjectArrayList<StartSeen> startSeen = new ObjectArrayList<>();
     private final ObjectArrayList<ChunkMap.TrackedEntity> resync = new ObjectArrayList<>();
@@ -96,6 +93,10 @@ public final class TrackerCtx {
         itemFrames.add(itemFrame);
     }
 
+    public void updateItemFrameViewers(ItemFrame itemFrame) {
+        itemFrameViewers.add(itemFrame);
+    }
+
     public void citizensEntity(ChunkMap.TrackedEntity entity) {
         pluginEntity.add(entity);
     }
@@ -127,6 +128,7 @@ public final class TrackerCtx {
 
     Object2ObjectOpenHashMap<ServerPlayerConnection, ObjectArrayList<Packet<?>>> join(TrackerCtx other) {
         itemFrames.addAll(other.itemFrames);
+        itemFrameViewers.addAll(other.itemFrameViewers);
         stopSeen.addAll(other.stopSeen);
         startSeen.addAll(other.startSeen);
         pluginEntity.addAll(other.pluginEntity);
@@ -139,6 +141,7 @@ public final class TrackerCtx {
 
     void reset() {
         itemFrames.clear();
+        itemFrameViewers.clear();
         stopSeen.clear();
         startSeen.clear();
         pluginEntity.clear();
@@ -195,7 +198,13 @@ public final class TrackerCtx {
 
         if (!itemFrames.isEmpty()) {
             for (ItemFrame itemFrame : itemFrames) {
-                handleItemFrame(itemFrame);
+                handleItemFrame(itemFrame, true);
+            }
+        }
+
+        if (!itemFrameViewers.isEmpty()) {
+            for (ItemFrame itemFrame : itemFrameViewers) {
+                handleItemFrame(itemFrame, false);
             }
         }
 
@@ -237,25 +246,12 @@ public final class TrackerCtx {
         }
     }
 
-    private void handleItemFrame(ItemFrame itemFrame) {
-        MapId mapId = itemFrame.cachedMapId; // Paper - Perf: Cache map ids on item frames
-        MapItemSavedData savedData = MapItem.getSavedData(mapId, world);
-        if (savedData == null) {
-            return;
-        }
+    private static void handleItemFrame(ItemFrame itemFrame, boolean tickFrame) {
         ChunkMap.TrackedEntity tracker = itemFrame.moonrise$getTrackedEntity();
         if (tracker == null) {
             return;
         }
-        ItemStack item = itemFrame.getItem();
-        for (ServerPlayerConnection connection : tracker.seenBy()) {
-            ServerPlayer serverPlayer = connection.getPlayer(); // Paper
-            savedData.tickCarriedBy(serverPlayer, item);
-            Packet<?> updatePacket = savedData.getUpdatePacket(mapId, serverPlayer);
-            if (updatePacket != null) {
-                send(serverPlayer.connection, updatePacket);
-            }
-        }
+        tracker.serverEntity.leaf$updateFrameMap(tickFrame);
     }
 
     private void handleStartTrack(StartSeen startSeen, boolean callEvent) {
@@ -278,6 +274,10 @@ public final class TrackerCtx {
                 continue;
             }
             connection.send(new ClientboundBundlePacket(list)); // #startTrackingEntity call after #send
+            // the player may have been removed from the tracker since, a viewer added now would never be removed
+            if (tracker.seenBy.contains(connection)) {
+                tracker.serverEntity.leaf$addFrameMapViewer(player);
+            }
             world.debugSynchronizers().startTrackingEntity(player, startSeen.e);
         }
     }
@@ -287,6 +287,9 @@ public final class TrackerCtx {
         for (ServerPlayerConnection connection : untrack.q) {
             if (tracker == null || !tracker.seenBy.contains(connection)) {
                 // client side will clean entities if it has changed dimension
+                if (tracker != null) {
+                    tracker.serverEntity.leaf$removeFrameMapViewer(connection.getPlayer());
+                }
                 send(connection, new ClientboundRemoveEntitiesPacket(untrack.e.getId()));
             }
         }
