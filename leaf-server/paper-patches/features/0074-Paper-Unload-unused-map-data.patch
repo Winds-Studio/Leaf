@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jason Penilla <11360596+jpenilla@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 15:31:47 -0700
+Subject: [PATCH] Paper: Unload unused map data
+
+Original license: GPL-3.0-only
+Original project: https://github.com/PaperMC/Paper
+Paper commit: https://github.com/PaperMC/Paper/commit/533ddb6587bde1ffd90ea7ca4a6df62fbdb4f577
+Paper pull request: https://github.com/PaperMC/Paper/pull/14500
+
+Backported from Paper 26.3
+
+Map data was kept in memory from first use until server shutdown.
+
+Map data is now managed by MapDataCache. Each time map data is saved,
+maps that were not used since the previous save are unloaded, as long as
+no player carries or views them, no plugin changed their renderers (the
+renderers live on the MapView and would be lost), and their file is up
+to date. Missing map lookups are no longer cached forever either.
+
+Unloaded maps are kept weakly: while anything still references one, e.g.
+a plugin holding its MapView, it is loaded again as the same object
+instead of being read from disk, so MapViews held by plugins keep working
+without new API.
+
+MapDataCache is thread-safe, except for unloading, which runs on the
+thread that saves map data.
+
+Behaviour changes:
+- MapInitializeEvent is called again when a map is read from disk after
+  it was unloaded and collected.
+- MapInitializeEvent for a new map is called after the map is registered,
+  so getting the map in a listener returns it. Previously it was looked up
+  on disk, returning null, or a separate stale copy if an old file existed
+  for that id.
+- MapView setters now mark the map dirty. Changes made through them were
+  previously only saved if something else marked the map dirty.
+- Maps are not unloaded while autosave is disabled.
+
+Leaf: maps are stored in the overworld's DimensionDataStorage on this
+version, so unused maps are unloaded before the overworld's data is saved.
+The storage cache is now concurrent, which also fixes the autosave crash
+(ConcurrentModificationException in collectDirtyTagsToSave) caused by
+plugins getting a MapView off the main thread.
+
+diff --git a/src/main/java/org/bukkit/craftbukkit/map/CraftMapView.java b/src/main/java/org/bukkit/craftbukkit/map/CraftMapView.java
+index e576bca9ceec9a79c5234faeb7a294d9841bcd41..bfdf163a3da08a96227ec6a29a85d14b7738d328 100644
+--- a/src/main/java/org/bukkit/craftbukkit/map/CraftMapView.java
++++ b/src/main/java/org/bukkit/craftbukkit/map/CraftMapView.java
+@@ -48,6 +48,7 @@ public final class CraftMapView implements MapView {
+     @Override
+     public void setScale(Scale scale) {
+         this.worldMap.scale = scale.getValue();
++        this.markDirty(); // Leaf - Paper: Unload unused map data
+     }
+ 
+     @Override
+@@ -69,6 +70,7 @@ public final class CraftMapView implements MapView {
+     public void setWorld(World world) {
+         this.worldMap.dimension = ((CraftWorld) world).getHandle().dimension();
+         this.worldMap.uniqueId = world.getUID();
++        this.markDirty(); // Leaf - Paper: Unload unused map data
+     }
+ 
+     @Override
+@@ -84,13 +86,30 @@ public final class CraftMapView implements MapView {
+     @Override
+     public void setCenterX(int x) {
+         this.worldMap.centerX = x;
++        this.markDirty(); // Leaf - Paper: Unload unused map data
+     }
+ 
+     @Override
+     public void setCenterZ(int z) {
+         this.worldMap.centerZ = z;
++        this.markDirty(); // Leaf - Paper: Unload unused map data
+     }
+ 
++    // Leaf start - Paper: Unload unused map data
++    private void markDirty() {
++        MinecraftServer.getServer().mapDataCache.markDirty(this.worldMap);
++    }
++
++    // Changed renderers keep the map loaded, load it again in case it was just unloaded
++    private void markUsed() {
++        if (this.worldMap.id != null) MinecraftServer.getServer().mapDataCache.markUsed(this.worldMap);
++    }
++
++    public boolean hasOnlyDefaultRenderer() {
++        return this.renderers.size() == 1 && this.renderers.getFirst().getClass() == CraftMapRenderer.class;
++    }
++    // Leaf end - Paper: Unload unused map data
++
+     @Override
+     public List<MapRenderer> getRenderers() {
+         return new ArrayList<MapRenderer>(this.renderers);
+@@ -102,6 +121,7 @@ public final class CraftMapView implements MapView {
+             this.renderers.add(renderer);
+             this.canvases.put(renderer, new WeakHashMap<>());
+             renderer.initialize(this);
++            this.markUsed(); // Leaf - Paper: Unload unused map data
+         }
+     }
+ 
+@@ -117,6 +137,7 @@ public final class CraftMapView implements MapView {
+                 }
+             }
+             this.canvases.remove(renderer);
++            this.markUsed(); // Leaf - Paper: Unload unused map data
+             return true;
+         } else {
+             return false;
+@@ -183,6 +204,7 @@ public final class CraftMapView implements MapView {
+     @Override
+     public void setTrackingPosition(boolean trackingPosition) {
+         this.worldMap.trackingPosition = trackingPosition;
++        this.markDirty(); // Leaf - Paper: Unload unused map data
+     }
+ 
+     @Override
+@@ -193,6 +215,7 @@ public final class CraftMapView implements MapView {
+     @Override
+     public void setUnlimitedTracking(boolean unlimited) {
+         this.worldMap.unlimitedTracking = unlimited;
++        this.markDirty(); // Leaf - Paper: Unload unused map data
+     }
+ 
+     @Override
+@@ -203,5 +226,6 @@ public final class CraftMapView implements MapView {
+     @Override
+     public void setLocked(boolean locked) {
+         this.worldMap.locked = locked;
++        this.markDirty(); // Leaf - Paper: Unload unused map data
+     }
+ }
